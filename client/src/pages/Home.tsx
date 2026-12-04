@@ -38,6 +38,7 @@ import {
   Star,
 } from "lucide-react";
 import { clearSession, getSession } from "@/lib/auth";
+import { LoadingDots } from "@/components/LoadingDots";
 
 type Station = {
   id: string;
@@ -102,6 +103,14 @@ const initialTrace: TraceItem[] = [
   { tool: "recommendation_guardrail", detail: "reachability + plug compatibility", result: "India station selected by total stop time", status: "complete" },
 ];
 
+function MetricSkeleton() {
+  return <div className="metric-card metric-skeleton" aria-hidden="true"><span /><strong /><small /></div>;
+}
+
+function StationRowSkeleton() {
+  return <div className="station-row station-row-skeleton" aria-hidden="true"><span><i /><b /><small /></span><span /><span /><span /><span /></div>;
+}
+
 function Metric({ label, value, accent, sub }: { label: string; value: string; accent?: string; sub?: string }) {
   return (
     <div className="metric-card">
@@ -148,6 +157,7 @@ export default function Home() {
   const [selectedId, setSelectedId] = useState("IN-0001");
   const [battery, setBattery] = useState(() => Number(localStorage.getItem("chargeflow-battery") ?? 18));
   const [vehicleName, setVehicleName] = useState(() => localStorage.getItem("chargeflow-vehicle") ?? "Polestar 2 Long Range");
+  const [vehicleRangeKm, setVehicleRangeKm] = useState(() => Number(localStorage.getItem("chargeflow-range-km") ?? 0));
   const [profileName, setProfileName] = useState("ChargeFlow driver");
   const [preferredPlug, setPreferredPlug] = useState(() => localStorage.getItem("chargeflow-plug") ?? "CCS");
   const [locationContext, setLocationContext] = useState<LocationContext>(() => {
@@ -170,6 +180,7 @@ export default function Home() {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const [vehicleLookupBusy, setVehicleLookupBusy] = useState(false);
   const [favoriteIds, setFavoriteIds] = useState<string[]>(() => JSON.parse(localStorage.getItem("chargeflow-favorites") ?? "[]") as string[]);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => JSON.parse(localStorage.getItem("chargeflow-recent-searches") ?? "[]") as string[]);
   const [routeHistory, setRouteHistory] = useState<RouteRecord[]>(() => JSON.parse(localStorage.getItem("chargeflow-route-history") ?? "[]") as RouteRecord[]);
@@ -182,6 +193,8 @@ export default function Home() {
   const [mapZoom, setMapZoom] = useState(1);
   const [lastRefresh, setLastRefresh] = useState(() => new Date());
   const [networkSummary, setNetworkSummary] = useState<NetworkSummary | null>(null);
+  const [stationsLoading, setStationsLoading] = useState(true);
+  const [summaryLoading, setSummaryLoading] = useState(true);
   const [chatMessages, setChatMessages] = useState([
     { from: "agent", text: "I’m watching Indian stations within range. Tell me where you are and what matters most right now.", time: "09:41" },
     { from: "user", text: "I’m near Connaught Place, at 18%. I need a CCS charger and don’t want to wait too long.", time: "09:42" },
@@ -217,6 +230,7 @@ export default function Home() {
 
   useEffect(() => { localStorage.setItem("chargeflow-battery", String(battery)); }, [battery]);
   useEffect(() => { localStorage.setItem("chargeflow-vehicle", vehicleName); }, [vehicleName]);
+  useEffect(() => { localStorage.setItem("chargeflow-range-km", String(vehicleRangeKm)); }, [vehicleRangeKm]);
   useEffect(() => { localStorage.setItem("chargeflow-plug", preferredPlug); }, [preferredPlug]);
   useEffect(() => { localStorage.setItem("chargeflow-location", JSON.stringify(locationContext)); }, [locationContext]);
   useEffect(() => { localStorage.setItem("chargeflow-favorites", JSON.stringify(favoriteIds)); }, [favoriteIds]);
@@ -227,10 +241,11 @@ export default function Home() {
     if (!session) return;
     fetch(`${PYTHON_API_BASE}/profile`, { headers: { Authorization: `Bearer ${session.token}` } }).then(async (response) => {
       if (!response.ok) return;
-      const data = await response.json() as { name: string; phone?: string; vehicle_name: string; preferred_plug: string; battery_percent: number; city: string; lat: number; lon: number };
+      const data = await response.json() as { name: string; phone?: string; vehicle_name: string; battery_capacity_kwh: number; range_km: number; preferred_plug: string; battery_percent: number; city: string; lat: number; lon: number };
       setProfileName(data.name || "ChargeFlow driver");
       setProfilePhone(data.phone ?? "");
       if (data.vehicle_name) setVehicleName(data.vehicle_name);
+      if (data.range_km) setVehicleRangeKm(data.range_km);
       setPreferredPlug(data.preferred_plug);
       setBattery(data.battery_percent);
       setLocationContext({ label: data.city, city: data.city, lat: data.lat, lon: data.lon });
@@ -293,6 +308,8 @@ export default function Home() {
         if (mapped.length > 0) setNetworkStations(mapped);
       } catch {
         // Keep fallback stations visible when the local API is unavailable.
+      } finally {
+        setStationsLoading(false);
       }
     };
     const loadSummary = async () => {
@@ -301,6 +318,8 @@ export default function Home() {
         if (response.ok) setNetworkSummary((await response.json()) as NetworkSummary);
       } catch {
         // Keep the last known summary while the API reconnects.
+      } finally {
+        setSummaryLoading(false);
       }
     };
     setLastRefresh(new Date());
@@ -324,11 +343,18 @@ export default function Home() {
   const saveQuickProfile = async () => {
     const session = getSession();
     if (!session) return;
+    setVehicleLookupBusy(true);
     try {
+      const lookupResponse = await fetch(`${PYTHON_API_BASE}/vehicle/lookup`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` }, body: JSON.stringify({ vehicle_name: vehicleName }) });
+      const lookup = await lookupResponse.json() as { detail?: string; vehicle_name?: string; battery_capacity_kwh?: number; range_km?: number; matches?: Array<{ vehicle_name: string; battery_capacity_kwh: number; range_km: number }> };
+      if (!lookupResponse.ok || !lookup.vehicle_name) throw new Error(lookupResponse.status === 404 ? "Vehicle not found. Try the manufacturer and model, such as Tata Nexon EV or MG Comet EV." : (lookup.detail ?? "Vehicle verification is temporarily unavailable."));
+      const selectedLookup = lookup.matches?.[0] ?? lookup;
+      if (!selectedLookup.vehicle_name) throw new Error("Vehicle lookup returned no verified variant");
       const current = await fetch(`${PYTHON_API_BASE}/profile`, { headers: { Authorization: `Bearer ${session.token}` } }).then((response) => response.json()) as Record<string, unknown>;
-      await fetch(`${PYTHON_API_BASE}/profile`, { method: "PUT", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` }, body: JSON.stringify({ ...current, name: profileName, vehicle_name: vehicleName, preferred_plug: preferredPlug, battery_percent: battery, city: locationContext.city, lat: locationContext.lat, lon: locationContext.lon }) });
-      setSettingsOpen(false); showNotice("Driver and vehicle settings saved to your account.");
-    } catch { showNotice("Settings saved locally; reconnect to sync your account."); }
+      const response = await fetch(`${PYTHON_API_BASE}/profile`, { method: "PUT", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` }, body: JSON.stringify({ ...current, name: profileName, vehicle_name: selectedLookup.vehicle_name, battery_capacity_kwh: selectedLookup.battery_capacity_kwh, range_km: selectedLookup.range_km, preferred_plug: preferredPlug, battery_percent: battery, city: locationContext.city, lat: locationContext.lat, lon: locationContext.lon }) });
+      if (!response.ok) throw new Error("Vehicle settings could not be saved");
+      setVehicleName(selectedLookup.vehicle_name); setVehicleRangeKm(selectedLookup.range_km ?? 0); setSettingsOpen(false); showNotice(`Verified ${selectedLookup.vehicle_name}; battery and range updated.`);
+    } catch (cause) { showNotice(cause instanceof Error ? cause.message : "Vehicle lookup failed; try again."); } finally { setVehicleLookupBusy(false); }
   };
   const setTableSort = (mode: "total" | "wait" | "price") => {
     if (sortMode === mode) setSortDirection((direction) => direction === "asc" ? "desc" : "asc");
@@ -371,7 +397,6 @@ export default function Home() {
         <nav className={`topnav ${mobileNav ? "open" : ""}`}>
           <button className="nav-link active" onClick={() => showNotice("Live network is the active workspace.")}><Activity size={15} /> Live network</button>
           <button className="nav-link" onClick={() => document.querySelector(".chat-panel")?.scrollIntoView({ behavior: "smooth" })}><MessageSquareText size={15} /> Agent console</button>
-          <button className="nav-link" onClick={() => navigate("/automations")}><Sparkles size={15} /> Automations</button>
           <button className="nav-link" onClick={() => showNotice(`Python API status: ${pythonStatus}. Recommendations are dataset-backed.`)}><Gauge size={15} /> Model health</button>
         </nav>
         <div className="top-actions">
@@ -383,8 +408,8 @@ export default function Home() {
         </div>
       </header>
 
-      {notice && <div className="app-notice" role="status">{notice}</div>}
-      {profileMenuOpen && <div className="profile-menu" role="menu"><div className="profile-menu-head"><div className="avatar profile-menu-avatar">{(profileName || "IN").split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase()}</div><div><strong>{profileName || "ChargeFlow driver"}</strong><span>{getSession()?.email ?? "Your account"}</span></div></div><div className="profile-summary"><div><span>Vehicle</span><strong>{vehicleName}</strong></div><div><span>Connector</span><strong>{preferredPlug}</strong></div><div><span>Location</span><strong>{locationContext.city}</strong></div>{profilePhone && <div><span>Phone</span><strong>{profilePhone}</strong></div>}</div><button className="profile-menu-action" onClick={() => { setProfileMenuOpen(false); navigate("/profile"); }}><Settings2 size={15} /> View and edit profile <ArrowUpRight size={13} /></button><div className="profile-menu-divider" /><div className="profile-menu-label">Need help?</div><a className="profile-support-link" href={`tel:${SUPPORT_PHONE.replace(/[^+\d]/g, "")}`}><Phone size={14} /><span><strong>Call helpline</strong><small>{SUPPORT_PHONE}</small></span></a><a className="profile-support-link" href={`mailto:${SUPPORT_EMAIL}?subject=ChargeFlow%20support%20request`}><Mail size={14} /><span><strong>Email support</strong><small>{SUPPORT_EMAIL}</small></span></a><button className="profile-menu-signout" onClick={() => void logout}><LogOut size={14} /> Sign out</button></div>}
+      {notice && <div className="app-notice" role="status">{notice}</div>}{vehicleLookupBusy && <div className="vehicle-lookup-overlay"><LoadingDots label="Checking vehicle specifications" /><p>Searching trusted EV data for battery capacity and range.</p></div>}
+      {profileMenuOpen && <div className="profile-menu" role="menu"><div className="profile-menu-head"><div className="avatar profile-menu-avatar">{(profileName || "IN").split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase()}</div><div><strong>{profileName || "ChargeFlow driver"}</strong><span>{getSession()?.email ?? "Your account"}</span></div></div><div className="profile-summary"><div><span>Vehicle</span><strong>{vehicleName}</strong></div><div><span>Connector</span><strong>{preferredPlug}</strong></div><div><span>Location</span><strong>{locationContext.city}</strong></div>{profilePhone && <div><span>Phone</span><strong>{profilePhone}</strong></div>}</div><button className="profile-menu-action" onClick={() => { setProfileMenuOpen(false); navigate("/profile"); }}><Settings2 size={15} /> View and edit profile <ArrowUpRight size={13} /></button><div className="profile-menu-divider" /><div className="profile-menu-label">Need help?</div><a className="profile-support-link" href={`tel:${SUPPORT_PHONE.replace(/[^+\d]/g, "")}`}><Phone size={14} /><span><strong>Call helpline</strong><small>{SUPPORT_PHONE}</small></span></a><a className="profile-support-link" href={`mailto:${SUPPORT_EMAIL}?subject=ChargeFlow%20support%20request`}><Mail size={14} /><span><strong>Email support</strong><small>{SUPPORT_EMAIL}</small></span></a><button className="profile-menu-signout" onClick={() => void logout()}><LogOut size={14} /> Sign out</button></div>}
       {settingsOpen && <div className="settings-popover"><div className="eyebrow">Driver settings</div><label>Vehicle name<input value={vehicleName} onChange={(event) => setVehicleName(event.target.value)} /></label><label>Preferred plug<select value={preferredPlug} onChange={(event) => setPreferredPlug(event.target.value)}><option value="CCS">CCS</option><option value="Type 2">Type 2</option><option value="NACS">NACS</option></select></label><button onClick={() => void saveQuickProfile()}>Save settings</button><button className="profile-link" onClick={() => navigate("/profile")}>Open account profile <ArrowUpRight size={13} /></button></div>}
       <div className="workspace">
         <aside className="sidebar">
@@ -398,7 +423,7 @@ export default function Home() {
             <div className="vehicle-meta">{preferredPlug} compatible <span>·</span> 78 kWh battery</div>
             <div className="battery-readout"><span>Current charge</span><strong>{battery}%</strong></div>
             <div className="battery-track"><div style={{ width: `${battery}%` }} /></div>
-            <div className="battery-foot"><span>Est. range</span><span className="range-value">{Math.round(battery * 4.1)} km</span></div>
+            <div className="battery-foot"><span>Est. range</span><span className="range-value">{vehicleRangeKm || Math.round(battery * 4.1)} km</span></div>
           </div>
           <div className="sidebar-section">
             <div className="section-label">Current context</div>
@@ -421,9 +446,11 @@ export default function Home() {
             <div className="location-picker"><button className="location-button" onClick={() => setLocationOpen((open) => !open)}><Crosshair size={16} /> {locationContext.label} <ChevronDown size={15} /></button>{locationOpen && <div className="location-menu">{LOCATION_PRESETS.map((preset) => <button key={preset.label} onClick={() => { setLocationContext(preset); setLocationOpen(false); showNotice(`Location changed to ${preset.label}.`); }}>{preset.label}<span>{preset.city}</span></button>)}</div>}</div>
           </div>
           <div className="metrics-row">
-            <Metric label="Stations in range" value={String(networkSummary?.station_count ?? networkStations.length)} sub={`${networkSummary?.low_wait_count ?? 0} with low wait`} />
-            <Metric label="Network wait" value={`${networkSummary?.average_wait ?? "—"} min`} accent="#1e9b77" sub={`Avg. ₹${networkSummary?.average_price ?? "—"}/kWh`} />
-            <Metric label="Open connectors" value={`${networkSummary?.open_connectors ?? "—"} / ${networkSummary?.total_connectors ?? "—"}`} sub="Across nearby hubs" />
+            {summaryLoading && !networkSummary ? <><MetricSkeleton /><MetricSkeleton /><MetricSkeleton /></> : <>
+              <Metric label="Stations in range" value={String(networkSummary?.station_count ?? networkStations.length)} sub={`${networkSummary?.low_wait_count ?? 0} with low wait`} />
+              <Metric label="Network wait" value={`${networkSummary?.average_wait ?? "—"} min`} accent="#1e9b77" sub={`Avg. ₹${networkSummary?.average_price ?? "—"}/kWh`} />
+              <Metric label="Open connectors" value={`${networkSummary?.open_connectors ?? "—"} / ${networkSummary?.total_connectors ?? "—"}`} sub="Across nearby hubs" />
+            </>}
           </div>
 
           <section className="map-card">
@@ -447,7 +474,7 @@ export default function Home() {
             {recentSearches.length > 0 && <div className="recent-searches"><span>Recent</span>{recentSearches.map((query) => <button key={query} onClick={() => setStationQuery(query)}>{query}</button>)}</div>}
             <div className="station-table">
               <div className="station-table-head"><button onClick={() => setTableSort("total")}>Station</button><button onClick={() => setTableSort("total")}>Distance</button><button onClick={() => setTableSort("wait")}>Predicted wait {sortMode === "wait" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button><button onClick={() => setTableSort("price")}>Price {sortMode === "price" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button><span /></div>
-              {sortedStations.length > 0 ? sortedStations.map((station, index) => (
+              {stationsLoading ? <>{Array.from({ length: 4 }, (_, index) => <StationRowSkeleton key={index} />)}</> : sortedStations.length > 0 ? sortedStations.map((station, index) => (
                 <button key={station.id} className={`station-row ${station.id === selectedId ? "active" : ""}`} onClick={() => selectStation(station)}>
                   <span className="station-name-cell"><span className={`mini-station-icon ${station.tone}`}><PlugZap size={14} /></span><span><strong>{station.name}</strong><small>{station.area} <b>{station.type}</b></small></span>{index === 0 && <span className="best-pill">BEST</span>}</span>
                   <span>{station.distance}<small>{station.drive} drive</small></span>

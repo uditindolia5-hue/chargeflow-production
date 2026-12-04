@@ -1,4 +1,5 @@
 import csv
+import difflib
 import io
 import os
 import secrets
@@ -8,6 +9,8 @@ import base64
 import hmac
 import sqlite3
 import time
+import smtplib
+from email.message import EmailMessage
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 from math import asin, cos, radians, sin, sqrt
@@ -77,6 +80,7 @@ class RegisterRequest(BaseModel):
     name: str
     email: str
     password: str
+    turnstile_token: str | None = None
 
 class PasswordResetRequest(BaseModel):
     email: str
@@ -85,11 +89,18 @@ class PasswordResetConfirm(BaseModel):
     token: str
     password: str
 
+class EmailVerificationRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+class VehicleLookupRequest(BaseModel):
+    vehicle_name: str = Field(min_length=2, max_length=120)
+
 class ProfileUpdate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     phone: str = Field(default="", max_length=30)
     vehicle_name: str = Field(default="", max_length=120)
     battery_capacity_kwh: float = Field(default=78, ge=1, le=300)
+    range_km: float = Field(default=0, ge=0, le=2000)
     preferred_plug: str = Field(default="CCS", max_length=30)
     battery_percent: int = Field(default=18, ge=0, le=100)
     city: str = Field(default="New Delhi", min_length=2, max_length=80)
@@ -134,18 +145,110 @@ SESSION_SECRET = os.getenv("CHARGEFLOW_SESSION_SECRET", "development-session-sec
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
 GOOGLE_STATES: set[str] = set()
 AUTH_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "chargeflow_auth.sqlite3"
+VEHICLE_CATALOG_URL = "https://gaia-charge.github.io/evdb/v1/vehicles.json"
+VEHICLE_CATALOG: list[dict[str, Any]] | None = None
+VEHICLE_CATALOG_FETCHED_AT = 0.0
+VEHICLE_CATALOG_TTL = 60 * 60 * 24
+INDIA_EV_CATALOG: list[dict[str, Any]] = [
+    {"brand": "Tata", "model": "Nexon EV", "variant_name": "Nexon EV 45", "model_year": 2025, "battery_usable_kwh": 45.0, "range_wltp_km": 489, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/nexon/ev.html"},
+    {"brand": "Tata", "model": "Nexon EV", "variant_name": "Nexon EV 30", "model_year": 2025, "battery_usable_kwh": 30.0, "range_wltp_km": 275, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/nexon/ev.html"},
+    {"brand": "Tata", "model": "Punch EV", "variant_name": "Punch EV 35", "model_year": 2025, "battery_usable_kwh": 35.0, "range_wltp_km": 421, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/punch/ev.html"},
+    {"brand": "Tata", "model": "Punch EV", "variant_name": "Punch EV 25", "model_year": 2025, "battery_usable_kwh": 25.0, "range_wltp_km": 315, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/punch/ev.html"},
+    {"brand": "Tata", "model": "Curvv EV", "variant_name": "Curvv EV 55", "model_year": 2025, "battery_usable_kwh": 55.0, "range_wltp_km": 502, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/curvv/ev.html"},
+    {"brand": "Tata", "model": "Tiago EV", "variant_name": "Tiago EV 24", "model_year": 2025, "battery_usable_kwh": 24.0, "range_wltp_km": 315, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/tiago/ev.html"},
+    {"brand": "Mahindra", "model": "XUV400", "variant_name": "XUV400 EL Pro 39.4", "model_year": 2025, "battery_usable_kwh": 39.4, "range_wltp_km": 456, "source": "Mahindra India", "source_url": "https://auto.mahindra.com/suv/xuv400"},
+    {"brand": "Mahindra", "model": "BE 6", "variant_name": "BE 6 79 kWh", "model_year": 2025, "battery_usable_kwh": 79.0, "range_wltp_km": 682, "source": "Mahindra India", "source_url": "https://auto.mahindra.com/suv/be-6"},
+    {"brand": "Mahindra", "model": "XEV 9e", "variant_name": "XEV 9e 79 kWh", "model_year": 2025, "battery_usable_kwh": 79.0, "range_wltp_km": 656, "source": "Mahindra India", "source_url": "https://auto.mahindra.com/suv/xev-9e"},
+    {"brand": "MG", "model": "Comet EV", "variant_name": "Comet EV", "model_year": 2025, "battery_usable_kwh": 17.3, "range_wltp_km": 230, "source": "MG Motor India", "source_url": "https://www.mgmotor.co.in/ourcars/mg-comet-ev"},
+    {"brand": "MG", "model": "Windsor EV", "variant_name": "Windsor EV", "model_year": 2025, "battery_usable_kwh": 38.0, "range_wltp_km": 331, "source": "MG Motor India", "source_url": "https://www.mgmotor.co.in/ourcars/mgwindsor"},
+    {"brand": "MG", "model": "ZS EV", "variant_name": "ZS EV", "model_year": 2025, "battery_usable_kwh": 50.3, "range_wltp_km": 461, "source": "MG Motor India", "source_url": "https://www.mgmotor.co.in/ourcars/mg-zs-ev"},
+    {"brand": "Hyundai", "model": "Creta Electric", "variant_name": "Creta Electric 51.4", "model_year": 2025, "battery_usable_kwh": 51.4, "range_wltp_km": 473, "source": "Hyundai India", "source_url": "https://www.hyundai.com/in/en/find-a-car/creta-electric/highlights"},
+    {"brand": "Kia", "model": "EV6", "variant_name": "EV6 GT Line", "model_year": 2025, "battery_usable_kwh": 77.4, "range_wltp_km": 528, "source": "Kia India", "source_url": "https://www.kia.com/in/our-vehicles/ev6/showroom.html"},
+    {"brand": "BYD", "model": "Atto 3", "variant_name": "Atto 3", "model_year": 2025, "battery_usable_kwh": 60.5, "range_wltp_km": 521, "source": "BYD India", "source_url": "https://bydautoindia.com/atto3"},
+    {"brand": "BYD", "model": "Seal", "variant_name": "Seal Premium", "model_year": 2025, "battery_usable_kwh": 82.5, "range_wltp_km": 650, "source": "BYD India", "source_url": "https://bydautoindia.com/seal"},
+    {"brand": "Citroen", "model": "eC3", "variant_name": "eC3", "model_year": 2025, "battery_usable_kwh": 29.2, "range_wltp_km": 320, "source": "Citroën India", "source_url": "https://www.citroen.in/about-citroen/e-c3"},
+    {"brand": "Tata", "model": "Harrier EV", "variant_name": "Harrier EV", "model_year": 2025, "battery_usable_kwh": 65.0, "range_wltp_km": 500, "source": "Tata Motors India", "source_url": "https://ev.tatamotors.com/"},
+    {"brand": "Mahindra", "model": "XEV 9e", "variant_name": "XEV 9e 59 kWh", "model_year": 2025, "battery_usable_kwh": 59.0, "range_wltp_km": 542, "source": "Mahindra India", "source_url": "https://auto.mahindra.com/suv/xev-9e"},
+    {"brand": "Mahindra", "model": "BE 6", "variant_name": "BE 6 59 kWh", "model_year": 2025, "battery_usable_kwh": 59.0, "range_wltp_km": 557, "source": "Mahindra India", "source_url": "https://auto.mahindra.com/suv/be-6"},
+    {"brand": "Hyundai", "model": "Ioniq 5", "variant_name": "Ioniq 5", "model_year": 2025, "battery_usable_kwh": 72.6, "range_wltp_km": 481, "source": "Hyundai India", "source_url": "https://www.hyundai.com/in/en/find-a-car/ioniq5/highlights"},
+    {"brand": "Kia", "model": "EV9", "variant_name": "EV9", "model_year": 2025, "battery_usable_kwh": 99.8, "range_wltp_km": 561, "source": "Kia India", "source_url": "https://www.kia.com/in/our-vehicles/ev9/showroom.html"},
+    {"brand": "BYD", "model": "e6", "variant_name": "e6", "model_year": 2025, "battery_usable_kwh": 71.7, "range_wltp_km": 522, "source": "BYD India", "source_url": "https://bydautoindia.com/e6"},
+    {"brand": "BYD", "model": "Sealion 7", "variant_name": "Sealion 7 Premium", "model_year": 2025, "battery_usable_kwh": 91.5, "range_wltp_km": 567, "source": "BYD India", "source_url": "https://bydautoindia.com/sealion7"},
+    {"brand": "Volvo", "model": "XC40 Recharge", "variant_name": "XC40 Recharge", "model_year": 2025, "battery_usable_kwh": 78.0, "range_wltp_km": 418, "source": "Volvo Cars India", "source_url": "https://www.volvocars.com/in/cars/xc40-electric/"},
+]
+
+def vehicle_catalog() -> list[dict[str, Any]]:
+    global VEHICLE_CATALOG, VEHICLE_CATALOG_FETCHED_AT
+    if VEHICLE_CATALOG is not None and time.time() - VEHICLE_CATALOG_FETCHED_AT < VEHICLE_CATALOG_TTL:
+        return VEHICLE_CATALOG
+    try:
+        with urlopen(UrlRequest(VEHICLE_CATALOG_URL, headers={"User-Agent": "ChargeFlow/1.0"}), timeout=15) as response:
+            payload = json.loads(response.read().decode())
+        rows = payload.get("results", []) if isinstance(payload, dict) else []
+        VEHICLE_CATALOG = [row for row in rows if isinstance(row, dict) and row.get("brand") and row.get("model")]
+        VEHICLE_CATALOG_FETCHED_AT = time.time()
+        return VEHICLE_CATALOG
+    except Exception as error:
+        if VEHICLE_CATALOG is not None:
+            return VEHICLE_CATALOG
+        raise HTTPException(status_code=503, detail=f"Vehicle data service is temporarily unavailable: {error}")
+
+def lookup_vehicle_details(vehicle_name: str) -> dict[str, Any]:
+    def normalize(value: str) -> str:
+        return " ".join("".join(character if character.isalnum() else " " for character in value.lower()).split())
+
+    query = normalize(vehicle_name)
+    aliases = {"nexon": "nexon ev", "tata nexon": "tata nexon ev", "punch": "punch ev", "curvv": "curvv ev", "tiago": "tiago ev", "comet": "comet ev", "windsor": "windsor ev", "zs": "zs ev", "atto": "atto 3", "ioniq": "ioniq 5"}
+    query = normalize(aliases.get(query, query))
+    def rows_matching(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [row for row in rows if query in normalize(" ".join(str(row.get(key, "")) for key in ("brand", "model", "variant_name")))]
+
+    exact = rows_matching(INDIA_EV_CATALOG)
+    if not exact:
+        exact = rows_matching(vehicle_catalog())
+    if not exact:
+        catalog = INDIA_EV_CATALOG + vehicle_catalog()
+        candidates = [(difflib.SequenceMatcher(None, query, normalize(" ".join(str(row.get(key, "")) for key in ("brand", "model", "variant_name")))).ratio(), row) for row in catalog]
+        exact = [row for score, row in sorted(candidates, key=lambda item: item[0], reverse=True)[:3] if score >= 0.58]
+    if not exact:
+        raise HTTPException(status_code=404, detail="We could not verify that EV model. Try the make and model, for example Tesla Model 3.")
+    row = exact[0]
+    battery = row.get("battery_usable_kwh")
+    range_km = row.get("range_wltp_km") or row.get("range_real_world_km")
+    if not battery or not range_km:
+        raise HTTPException(status_code=422, detail="We found the model but not complete battery and range specifications.")
+    def format_match(item: dict[str, Any]) -> dict[str, Any]:
+        connector = item.get("recommended_connector") or item.get("charge_port") or ("Type 2 AC" if item.get("model") == "Comet EV" else "CCS2")
+        dc_power = item.get("dc_charge_power_kw") or (3.3 if item.get("model") == "Comet EV" else 50)
+        return {"vehicle_name": f"{item['brand']} {item['model']}" + (f" · {item['variant_name']}" if item.get("variant_name") and item["variant_name"] != item["model"] else ""), "battery_capacity_kwh": round(float(item["battery_usable_kwh"]), 1), "range_km": round(float(item.get("range_wltp_km") or item.get("range_real_world_km"))), "model_year": item.get("model_year"), "recommended_connector": connector, "dc_charge_power_kw": round(float(dc_power)), "ac_charge_power_kw": round(float(item.get("ac_charge_power_kw") or (3.3 if connector == "Type 2 AC" else 7.2))), "source": item.get("source", "Open EVDB"), "source_url": item.get("source_url") or f"https://gaia-charge.github.io/evdb/v1/vehicles/{item.get('id', '')}.json"}
+    selected = format_match(row)
+    model_matches = []
+    for item in exact:
+        if item.get("brand") == row.get("brand") and item.get("model") == row.get("model") and item.get("battery_usable_kwh") and (item.get("range_wltp_km") or item.get("range_real_world_km")):
+            match = format_match(item)
+            if match["vehicle_name"] not in {entry["vehicle_name"] for entry in model_matches}:
+                model_matches.append(match)
+    selected["matches"] = model_matches[:8]
+    base_name = " ".join(str(row.get(key, "")).lower() for key in ("brand", "model")).strip()
+    selected["needs_variant_selection"] = len(model_matches) > 1 and query == base_name
+    return selected
+
 
 def auth_db() -> sqlite3.Connection:
     AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(AUTH_DB_PATH)
     connection.row_factory = sqlite3.Row
-    connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
+    connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
     if "active" not in columns: connection.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
     if "updated_at" not in columns: connection.execute("ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
     if "phone" not in columns: connection.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+    if "email_verified" not in columns: connection.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
     connection.execute("CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+    profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
+    if "range_km" not in profile_columns: connection.execute("ALTER TABLE profiles ADD COLUMN range_km REAL NOT NULL DEFAULT 0")
+    connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, range_km REAL NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at INTEGER NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS automation_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_status TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS automation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)")
@@ -167,6 +270,41 @@ def verify_password(password: str, stored: str) -> bool:
         expected = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), 120_000).hex()
         return secrets.compare_digest(expected, digest_hex)
     except (ValueError, TypeError):
+        return False
+
+def verify_turnstile(token: str | None, remote_ip: str | None = None) -> None:
+    secret = os.getenv("CLOUDFLARE_TURNSTILE_SECRET_KEY", "").strip()
+    if not secret:
+        return
+    if not token:
+        raise HTTPException(status_code=400, detail="Complete the Cloudflare bot verification first")
+    payload = urlencode({"secret": secret, "response": token, **({"remoteip": remote_ip} if remote_ip else {})}).encode()
+    try:
+        with urlopen(UrlRequest("https://challenges.cloudflare.com/turnstile/v0/siteverify", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"}), timeout=10) as response:
+            result = json.loads(response.read().decode())
+    except Exception:
+        raise HTTPException(status_code=503, detail="Cloudflare verification is temporarily unavailable")
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail="Cloudflare could not verify this request")
+
+def send_verification_email(email: str, name: str, token: str) -> bool:
+    host, sender = os.getenv("CHARGEFLOW_SMTP_HOST", "").strip(), os.getenv("CHARGEFLOW_SMTP_FROM", "").strip()
+    if not host or not sender:
+        return False
+    port = int(os.getenv("CHARGEFLOW_SMTP_PORT", "587"))
+    frontend = os.getenv("CHARGEFLOW_FRONTEND_URL", "https://chargeyourev.com").rstrip("/")
+    message = EmailMessage()
+    message["Subject"] = "Verify your ChargeFlow email"
+    message["From"], message["To"] = sender, email
+    message.set_content(f"Hi {name},\n\nVerify your ChargeFlow account: {frontend}/python-api/auth/verify-email?token={token}\n\nThis link expires in 24 hours.")
+    try:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            if os.getenv("CHARGEFLOW_SMTP_TLS", "true").lower() == "true": server.starttls()
+            username, password = os.getenv("CHARGEFLOW_SMTP_USERNAME", ""), os.getenv("CHARGEFLOW_SMTP_PASSWORD", "")
+            if username and password: server.login(username, password)
+            server.send_message(message)
+        return True
+    except Exception:
         return False
 
 def configured_accounts() -> dict[str, dict[str, str]]:
@@ -287,6 +425,11 @@ def login(request: LoginRequest) -> dict[str, str]:
     account = next((value | {"role": value.get("role", role)} for role, value in configured_accounts().items() if value["email"].lower() == normalized_email and (verify_password(request.password, value["password"]) if value.get("hashed") else secrets.compare_digest(value["password"], request.password))), None)
     if not account:
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if os.getenv("CHARGEFLOW_EMAIL_VERIFICATION_REQUIRED", "false").lower() == "true":
+        with auth_db() as connection:
+            row = connection.execute("SELECT email_verified FROM users WHERE email = ?", (normalized_email,)).fetchone()
+        if row is not None and not bool(row["email_verified"]):
+            raise HTTPException(status_code=403, detail="Verify your email address before signing in")
     token = create_session(normalized_email, account["role"], account.get("name", ""))
     return {"token": token, "email": normalized_email, "role": account["role"]}
 
@@ -297,14 +440,39 @@ def register(request: RegisterRequest) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="Enter a valid name and email")
     if len(request.password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    verify_turnstile(request.turnstile_token)
     if normalized_email in {value["email"].lower() for value in configured_accounts().values()}:
         raise HTTPException(status_code=409, detail="An account with this email already exists")
     with auth_db() as connection:
         now = int(time.time())
-        connection.execute("INSERT INTO users (email, name, password_hash, role, active, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, ?, ?)", (normalized_email, request.name.strip(), hash_password(request.password), now, now))
+        verification_required = os.getenv("CHARGEFLOW_EMAIL_VERIFICATION_REQUIRED", "false").lower() == "true"
+        connection.execute("INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, ?, ?, ?)", (normalized_email, request.name.strip(), hash_password(request.password), 0 if verification_required else 1, now, now))
+        if verification_required:
+            verification_token = secrets.token_urlsafe(32)
+            connection.execute("INSERT INTO email_verifications (token, email, expires_at) VALUES (?, ?, ?)", (verification_token, normalized_email, now + 86400))
         connection.commit()
+    if verification_required:
+        if not send_verification_email(normalized_email, request.name.strip(), verification_token):
+            with auth_db() as connection:
+                connection.execute("DELETE FROM email_verifications WHERE email = ?", (normalized_email,))
+                connection.execute("DELETE FROM users WHERE email = ?", (normalized_email,))
+                connection.commit()
+            raise HTTPException(status_code=503, detail="Email verification is not configured. Add SMTP settings before enabling required verification.")
+        return {"verification_required": "true", "email": normalized_email, "role": "user"}
     token = create_session(normalized_email, "user", request.name.strip())
     return {"token": token, "email": normalized_email, "role": "user"}
+
+@app.get("/auth/verify-email")
+def verify_email(token: str) -> RedirectResponse:
+    frontend = os.getenv("CHARGEFLOW_FRONTEND_URL", "https://chargeyourev.com").rstrip("/")
+    with auth_db() as connection:
+        row = connection.execute("SELECT email, expires_at FROM email_verifications WHERE token = ?", (token,)).fetchone()
+        if not row or int(row["expires_at"]) < int(time.time()):
+            return RedirectResponse(f"{frontend}/login?verified=0")
+        connection.execute("UPDATE users SET email_verified = 1 WHERE email = ?", (row["email"],))
+        connection.execute("DELETE FROM email_verifications WHERE token = ?", (token,))
+        connection.commit()
+    return RedirectResponse(f"{frontend}/login?verified=1")
 
 @app.post("/auth/password-reset/request")
 def request_password_reset(request: PasswordResetRequest) -> dict[str, str]:
@@ -381,6 +549,11 @@ def google_callback(code: str, state: str):
 def me(authorization: str | None = Header(default=None)) -> dict[str, str]:
     return current_session(authorization)
 
+@app.post("/vehicle/lookup")
+def vehicle_lookup(request: VehicleLookupRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    current_session(authorization)
+    return lookup_vehicle_details(request.vehicle_name)
+
 @app.get("/profile")
 def profile(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     session = current_session(authorization)
@@ -389,15 +562,15 @@ def profile(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         if not user:
             configured = configured_accounts().get(session["role"], {})
             user = {"email": session["email"], "name": session.get("name") or configured.get("name", "ChargeFlow user"), "phone": "", "role": session["role"], "active": 1, "created_at": int(time.time())}
-        stored = connection.execute("SELECT vehicle_name, battery_capacity_kwh, preferred_plug, battery_percent, city, lat, lon, updated_at FROM profiles WHERE email = ?", (session["email"],)).fetchone()
-    return {"email": user["email"], "name": user["name"], "phone": user["phone"] if "phone" in user.keys() else "", "role": user["role"], "active": bool(user["active"]), "created_at": user["created_at"], "vehicle_name": stored["vehicle_name"] if stored else "", "battery_capacity_kwh": stored["battery_capacity_kwh"] if stored else 78, "preferred_plug": stored["preferred_plug"] if stored else "CCS", "battery_percent": stored["battery_percent"] if stored else 18, "city": stored["city"] if stored else DEFAULT_DRIVER["city"], "lat": stored["lat"] if stored else DEFAULT_DRIVER["lat"], "lon": stored["lon"] if stored else DEFAULT_DRIVER["lon"]}
+        stored = connection.execute("SELECT vehicle_name, battery_capacity_kwh, range_km, preferred_plug, battery_percent, city, lat, lon, updated_at FROM profiles WHERE email = ?", (session["email"],)).fetchone()
+    return {"email": user["email"], "name": user["name"], "phone": user["phone"] if "phone" in user.keys() else "", "role": user["role"], "active": bool(user["active"]), "created_at": user["created_at"], "vehicle_name": stored["vehicle_name"] if stored else "", "battery_capacity_kwh": stored["battery_capacity_kwh"] if stored else 78, "range_km": stored["range_km"] if stored else 0, "preferred_plug": stored["preferred_plug"] if stored else "CCS", "battery_percent": stored["battery_percent"] if stored else 18, "city": stored["city"] if stored else DEFAULT_DRIVER["city"], "lat": stored["lat"] if stored else DEFAULT_DRIVER["lat"], "lon": stored["lon"] if stored else DEFAULT_DRIVER["lon"]}
 
 @app.put("/profile")
 def update_profile(request: ProfileUpdate, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     session = current_session(authorization)
     now = int(time.time())
     with auth_db() as connection:
-        connection.execute("INSERT INTO profiles (email, vehicle_name, battery_capacity_kwh, preferred_plug, battery_percent, city, lat, lon, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET vehicle_name=excluded.vehicle_name, battery_capacity_kwh=excluded.battery_capacity_kwh, preferred_plug=excluded.preferred_plug, battery_percent=excluded.battery_percent, city=excluded.city, lat=excluded.lat, lon=excluded.lon, updated_at=excluded.updated_at", (session["email"], request.vehicle_name.strip(), request.battery_capacity_kwh, request.preferred_plug, request.battery_percent, request.city.strip(), request.lat, request.lon, now))
+        connection.execute("INSERT INTO profiles (email, vehicle_name, battery_capacity_kwh, range_km, preferred_plug, battery_percent, city, lat, lon, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET vehicle_name=excluded.vehicle_name, battery_capacity_kwh=excluded.battery_capacity_kwh, range_km=excluded.range_km, preferred_plug=excluded.preferred_plug, battery_percent=excluded.battery_percent, city=excluded.city, lat=excluded.lat, lon=excluded.lon, updated_at=excluded.updated_at", (session["email"], request.vehicle_name.strip(), request.battery_capacity_kwh, request.range_km, request.preferred_plug, request.battery_percent, request.city.strip(), request.lat, request.lon, now))
         connection.execute("UPDATE users SET name = ?, phone = ?, updated_at = ? WHERE email = ?", (request.name.strip(), request.phone.strip(), now, session["email"]))
         connection.commit()
     evaluate_low_battery_automations(session["email"], request.battery_percent)

@@ -7,7 +7,8 @@ const pythonPort = Number(process.env.CHARGEFLOW_PYTHON_PORT ?? "8001");
 
 function ensurePythonApi() {
   if (pythonProcess && !pythonProcess.killed) return;
-  pythonProcess = spawn("python3", ["-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", String(pythonPort)], {
+  const pythonCommand = process.platform === "win32" ? "python" : "python3";
+  pythonProcess = spawn(pythonCommand, ["-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", String(pythonPort)], {
     stdio: ["ignore", "ignore", "inherit"],
   });
   pythonProcess.on("exit", () => { pythonProcess = null; });
