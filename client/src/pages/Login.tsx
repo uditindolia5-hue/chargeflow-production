@@ -3,8 +3,7 @@ import { ArrowRight, Chrome, LockKeyhole, ShieldCheck, Sparkles, UserRound, Zap 
 import { useLocation } from "wouter";
 import { saveSession, type SessionUser } from "@/lib/auth";
 
-const API_BASE = "/python-api";
-const GOOGLE_ENABLED = import.meta.env.VITE_GOOGLE_ENABLED === "true";
+import { API_BASE } from "@/lib/api";
 const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined;
 declare global { interface Window { turnstile?: { render: (element: HTMLElement, options: { sitekey: string; callback: (token: string) => void; "expired-callback"?: () => void; "error-callback"?: () => void }) => string }; } }
 
@@ -57,7 +56,7 @@ export default function Login() {
     finally { setBusy(false); }
   };
 
-  const startGoogle = () => { if (!GOOGLE_ENABLED) { setError("Gmail sign-in is not configured yet. Add Google OAuth credentials to enable it."); return; } window.location.href = `${API_BASE}/auth/google/start`; };
+  const startGoogle = () => { window.location.href = `${API_BASE}/auth/google/start`; };
 
   return <div className="auth-shell">
     <div className="auth-aside"><div className="brand-lockup"><div className="brand-mark"><Zap size={19} fill="currentColor" /></div><div><div className="brand-name">charge<span>flow</span></div><div className="brand-caption">EV intelligence, in motion</div></div></div><div className="auth-promise"><div className="eyebrow">India charging intelligence</div><h1>Every stop,<br /><em>better planned.</em></h1><p>Find a reachable charger, compare predicted waits, and make the next kilometre count.</p><div className="auth-proof"><span><ShieldCheck size={15} /> Dataset-backed recommendations</span><span><Sparkles size={15} /> Explainable decision trace</span></div></div><div className="auth-aside-foot">CHARGEFLOW / SECURE ACCESS</div></div>

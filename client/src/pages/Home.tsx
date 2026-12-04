@@ -37,6 +37,7 @@ import {
   Zap,
   Star,
 } from "lucide-react";
+import { API_BASE } from "@/lib/api";
 import { clearSession, getSession } from "@/lib/auth";
 import { LoadingDots } from "@/components/LoadingDots";
 
@@ -85,7 +86,7 @@ type PythonRecommendation = {
   reason: string;
 };
 
-const PYTHON_API_BASE = "/python-api";
+const PYTHON_API_BASE = API_BASE;
 const SUPPORT_PHONE = import.meta.env.VITE_CHARGEFLOW_SUPPORT_PHONE ?? "+91 1800 123 4567";
 const SUPPORT_EMAIL = import.meta.env.VITE_CHARGEFLOW_SUPPORT_EMAIL ?? "uditindolia5@gmail.com";
 

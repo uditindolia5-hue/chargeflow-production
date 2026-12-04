@@ -4,7 +4,7 @@ import { useLocation } from "wouter";
 import { clearSession, getSession } from "@/lib/auth";
 import { LoadingDots } from "@/components/LoadingDots";
 
-const API_BASE = "/python-api";
+import { API_BASE } from "@/lib/api";
 const SUPPORT_PHONE = import.meta.env.VITE_CHARGEFLOW_SUPPORT_PHONE ?? "+91 1800 123 4567";
 const SUPPORT_EMAIL = import.meta.env.VITE_CHARGEFLOW_SUPPORT_EMAIL ?? "uditindolia5@gmail.com";
 type ProfileData = { email: string; name: string; phone: string; role: "user" | "admin"; vehicle_name: string; battery_capacity_kwh: number; range_km: number; preferred_plug: string; battery_percent: number; city: string; lat: number; lon: number };

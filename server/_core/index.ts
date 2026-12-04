@@ -36,8 +36,22 @@ async function startServer() {
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   registerPythonApiProxy(app);
+  app.get("/health", async (_req, res) => {
+    const pythonPort = Number(process.env.CHARGEFLOW_PYTHON_PORT ?? "8001");
+    try {
+      const upstream = await fetch(`http://127.0.0.1:${pythonPort}/health`);
+      const body = await upstream.json().catch(() => ({ detail: "Invalid Python health response" }));
+      res.status(upstream.ok ? 200 : 503).json({ service: "chargeflow", python: body });
+    } catch {
+      res.status(503).json({ service: "chargeflow", python: { status: "starting" } });
+    }
+  });
   registerStorageProxy(app);
-  registerOAuthRoutes(app);
+  // The active ChargeFlow login uses the FastAPI authentication routes.
+  // Only register the template's Manus OAuth routes when explicitly configured.
+  if (process.env.OAUTH_SERVER_URL) {
+    registerOAuthRoutes(app);
+  }
   // tRPC API
   app.use(
     "/api/trpc",

@@ -36,9 +36,29 @@ def load_local_env() -> None:
 load_local_env()
 
 app = FastAPI(title="ChargeFlow India API", version="0.2.0")
+
+configured_frontends = {
+    value.strip().rstrip("/")
+    for raw_value in (
+        os.getenv("FRONTEND_URL", ""),
+        os.getenv("CHARGEFLOW_FRONTEND_URL", ""),
+    )
+    for value in raw_value.split(",")
+    if value.strip()
+}
+allowed_frontends = {
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://chargeyourev.com",
+    *configured_frontends,
+}
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "https://3000-i5su53154ew76ghs7l7vn-b5498219.sg2.manus.computer", os.getenv("CHARGEFLOW_FRONTEND_URL", "https://chargeyourev.com")],
+    allow_origins=sorted(allowed_frontends),
+    allow_origin_regex=r"^https://([a-zA-Z0-9-]+\.)*vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

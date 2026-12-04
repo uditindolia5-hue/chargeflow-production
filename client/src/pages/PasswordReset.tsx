@@ -2,7 +2,7 @@ import { FormEvent, useState } from "react";
 import { useLocation } from "wouter";
 import { ArrowLeft, ArrowRight, KeyRound, LockKeyhole } from "lucide-react";
 
-const API_BASE = "/python-api";
+import { API_BASE } from "@/lib/api";
 
 export default function PasswordReset() {
   const [, navigate] = useLocation();

@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowLeft, CheckCircle2, Database, FileUp, Gauge, KeyRou
 import { useLocation } from "wouter";
 import { clearSession, getSession } from "@/lib/auth";
 
-const API_BASE = "/python-api";
+import { API_BASE } from "@/lib/api";
 type Overview = { station_count: number; cities: number; dataset: string; active_sessions: number; active_users: number; total_users: number; api_status: string };
 type Quality = { dataset: string; rows: number; cities: number; missing_coordinates: number; valid_coordinates: number; status: string };
 type Account = { email: string; name: string; phone?: string; role: "user" | "admin"; active: boolean; created_at: number; updated_at: number; managed_by?: string };

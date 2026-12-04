@@ -3,7 +3,7 @@ import { ArrowLeft, BellRing, Check, ChevronRight, Clock3, Mail, MessageSquare, 
 import { useLocation } from "wouter";
 import { getSession } from "@/lib/auth";
 
-const API_BASE = "/python-api";
+import { API_BASE } from "@/lib/api";
 type Rule = { id: number; name: string; event: string; connector: string; threshold: number; enabled: boolean; last_run_at: number | null; last_status: string | null };
 type Event = { id: number; rule_id: number; event: string; connector: string; status: string; message: string; created_at: number };
 type AutomationData = { rules: Rule[]; events: Event[]; delivery: { webhook_configured: boolean; supported_connectors: string[] } };
