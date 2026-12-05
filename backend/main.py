@@ -17,7 +17,7 @@ from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -164,7 +164,8 @@ REVOKED_SESSIONS: set[str] = set()
 SESSION_SECRET = os.getenv("CHARGEFLOW_SESSION_SECRET", "development-session-secret-change-me").encode()
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
 GOOGLE_STATES: set[str] = set()
-AUTH_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "chargeflow_auth.sqlite3"
+DATA_DIR = Path(os.getenv("CHARGEFLOW_DATA_DIR", str(Path(__file__).resolve().parents[1] / "data"))).expanduser()
+AUTH_DB_PATH = DATA_DIR / "chargeflow_auth.sqlite3"
 VEHICLE_CATALOG_URL = "https://gaia-charge.github.io/evdb/v1/vehicles.json"
 VEHICLE_CATALOG: list[dict[str, Any]] | None = None
 VEHICLE_CATALOG_FETCHED_AT = 0.0
@@ -278,6 +279,14 @@ def auth_db() -> sqlite3.Connection:
     connection.execute("DELETE FROM users WHERE email IN ('user@chargeflow.local', 'admin@chargeflow.local')")
     connection.commit()
     return connection
+
+def callback_frontend_url(request: Request) -> str:
+    """Return the public same-origin URL for OAuth redirects behind Render's proxy."""
+    forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if forwarded_host:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "https").split(",", 1)[0].strip()
+        return f"{forwarded_proto}://{forwarded_host.split(',', 1)[0].strip()}".rstrip("/")
+    return os.getenv("CHARGEFLOW_FRONTEND_URL", "http://localhost:3000").rstrip("/")
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
     salt = salt or os.urandom(16)
@@ -540,7 +549,7 @@ def google_start():
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}")
 
 @app.get("/auth/google/callback")
-def google_callback(code: str, state: str):
+def google_callback(request: Request, code: str, state: str):
     client_id = os.getenv("GOOGLE_CLIENT_ID")
     client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
@@ -561,8 +570,16 @@ def google_callback(code: str, state: str):
     with urlopen(profile_request, timeout=15) as profile_response:
         profile = json.loads(profile_response.read().decode())
     email = str(profile["email"]).lower()
-    token = create_session(email, "user", str(profile.get("name", "Google user")))
-    frontend = os.getenv("CHARGEFLOW_FRONTEND_URL", "http://localhost:3000")
+    name = str(profile.get("name", "Google user"))
+    with auth_db() as connection:
+        now = int(time.time())
+        connection.execute(
+            "INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, 1, ?, ?) ON CONFLICT(email) DO UPDATE SET name=excluded.name, email_verified=1, updated_at=excluded.updated_at",
+            (email, name, "google:" + secrets.token_urlsafe(24), now, now),
+        )
+        connection.commit()
+    token = create_session(email, "user", name)
+    frontend = callback_frontend_url(request)
     return RedirectResponse(f"{frontend}/login?token={token}&email={urlencode({'email': email})[6:]}&role=user")
 
 @app.get("/auth/me")
