@@ -1,0 +1,6 @@
+{
+  "name": "ChargeFlow",
+  "description": "EV charging intelligence platform with live location tracking, Kaggle India charging station dataset, reaching time estimates, wait prediction, and AI station recommendations.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

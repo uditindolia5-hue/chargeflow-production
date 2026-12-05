@@ -1,11 +1,12 @@
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Route, Switch, useLocation } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { LoadingDots } from "./components/LoadingDots";
 import { ThemeProvider } from "./contexts/ThemeContext";
-import { getSession } from "@/lib/auth";
+import { API_BASE } from "@/lib/api";
+import { getSession, saveSession, type SessionUser } from "@/lib/auth";
 
 const NotFound = lazy(() => import("@/pages/NotFound"));
 const BackPage = lazy(() => import("@/pages/BackPage"));
@@ -18,10 +19,51 @@ const Home = lazy(() => import("./pages/Home"));
 
 function ProtectedHome() {
   const [, navigate] = useLocation();
-  const session = getSession();
+  const [session, setSession] = useState<SessionUser | null>(() => getSession());
+  const [autostarting, setAutostarting] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).get("autostart") === "1" && !getSession();
+  });
+
   useEffect(() => {
-    if (!session) navigate("/login");
+    if (session) return;
+    const isAutostart = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("autostart") === "1";
+    if (!isAutostart) {
+      navigate("/login");
+      return;
+    }
+
+    let cancelled = false;
+    fetch(`${API_BASE}/auth/guest`, { method: "POST" })
+      .then(async (res) => {
+        if (!res.ok) throw new Error("Guest session unavailable");
+        const guest = (await res.json()) as SessionUser;
+        if (!cancelled) {
+          saveSession(guest);
+          setSession(guest);
+          setAutostarting(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAutostarting(false);
+          navigate("/login");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [navigate, session]);
+
+  if (autostarting) {
+    return (
+      <div className="route-loading">
+        <LoadingDots label="Starting ChargeFlow live session" />
+      </div>
+    );
+  }
+
   return session ? <Home /> : null;
 }
 

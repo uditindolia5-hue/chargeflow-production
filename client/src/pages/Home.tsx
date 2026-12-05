@@ -1,11 +1,9 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import {
   Activity,
-  ArrowDownRight,
   ArrowUpRight,
   BatteryCharging,
-  BatteryFull,
   CarFront,
   ChevronDown,
   ChevronRight,
@@ -25,6 +23,7 @@ import {
   Navigation,
   PlugZap,
   Phone,
+  Radar,
   Route,
   RefreshCw,
   Send,
@@ -41,18 +40,25 @@ import { API_BASE } from "@/lib/api";
 import { clearSession, getSession } from "@/lib/auth";
 import { LoadingDots } from "@/components/LoadingDots";
 import { MapView } from "@/components/Map";
+import { NearbyStationsModal } from "@/components/NearbyStationsModal";
 
 type Station = {
   id: string;
   name: string;
   area: string;
   distance: string;
+  distanceKm?: number;
   drive: string;
+  reachingTime?: string;
+  reachingMinutes?: number;
   wait: number;
   price: string;
   chargingRate: string;
   plugs: string;
   type: string;
+  operator?: string;
+  status?: string;
+  operational?: boolean;
   tone: "mint" | "amber" | "coral";
   x: number;
   y: number;
@@ -65,12 +71,25 @@ type Station = {
 };
 
 type LocationContext = { label: string; city: string; lat: number; lon: number };
-type NetworkSummary = { station_count: number; open_connectors: number; total_connectors: number; average_wait: number; low_wait_count: number; average_price: number; updated_at: number };
-type RouteRecord = { id: string; stationId: string; stationName: string; city: string; wait: number; distance: string; createdAt: string };
+type NetworkSummary = {
+  station_count: number;
+  open_connectors: number;
+  total_connectors: number;
+  average_wait: number;
+  low_wait_count: number;
+  average_price: number;
+  nearest_reaching_time?: string;
+  updated_at: number;
+};
+type RouteRecord = { id: string; stationId: string; stationName: string; city: string; wait: number; distance: string; reachingTime?: string; createdAt: string };
 
 const LOCATION_PRESETS: LocationContext[] = [
+  { label: "Kochi", city: "Kochi", lat: 9.9312, lon: 76.2673 },
+  { label: "Bhubaneswar", city: "Bhubaneswar", lat: 20.2961, lon: 85.8245 },
+  { label: "Kozhikode", city: "Kozhikode", lat: 11.2588, lon: 75.7804 },
+  { label: "Chennai", city: "Chennai", lat: 13.0827, lon: 80.2707 },
+  { label: "Pune", city: "Pune", lat: 18.5204, lon: 73.8567 },
   { label: "New Delhi", city: "New Delhi", lat: 28.6139, lon: 77.209 },
-  { label: "Gurugram", city: "Gurugram", lat: 28.4595, lon: 77.0266 },
   { label: "Bengaluru", city: "Bengaluru", lat: 12.9716, lon: 77.5946 },
   { label: "Mumbai", city: "Mumbai", lat: 19.076, lon: 72.8777 },
 ];
@@ -93,8 +112,8 @@ type TraceItem = {
 type ApiTrace = { tool_name: string; args: Record<string, unknown>; result: string };
 
 type PythonRecommendation = {
-  recommendation: { id?: string; name: string; drive_minutes: number; wait: number } | null;
-  alternative: { name: string } | null;
+  recommendation: { id?: string; name: string; drive_minutes: number; wait: number; distance?: string; reaching_time?: string } | null;
+  alternative: { name: string; price?: string; distance?: string } | null;
   reason: string;
 };
 
@@ -102,18 +121,17 @@ const PYTHON_API_BASE = API_BASE;
 const SUPPORT_PHONE = import.meta.env.VITE_CHARGEFLOW_SUPPORT_PHONE ?? "+91 1800 123 4567";
 const SUPPORT_EMAIL = import.meta.env.VITE_CHARGEFLOW_SUPPORT_EMAIL ?? "uditindolia5@gmail.com";
 
-const stations: Station[] = [
-  { id: "IN-0001", name: "IOCL Rajokri Station", area: "New Delhi · NH 8", distance: "1.8 km", drive: "7 min", wait: 4, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "4 / 6 free", type: "CCS · DC Fast", tone: "mint", x: 68, y: 34, selected: true },
-  { id: "IN-0002", name: "Athergrid CP", area: "Connaught Place", distance: "2.4 km", drive: "9 min", wait: 11, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "2 / 6 free", type: "CCS · DC Fast", tone: "amber", x: 42, y: 56 },
-  { id: "IN-0003", name: "Galleria DC Charging", area: "Gurugram · Sector 28", distance: "3.1 km", drive: "12 min", wait: 18, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "1 / 6 free", type: "CCS · DC Fast", tone: "coral", x: 77, y: 66 },
-  { id: "IN-0004", name: "Highway Xpress", area: "Behror · Jaipur–Delhi", distance: "3.8 km", drive: "14 min", wait: 7, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "5 / 6 free", type: "CCS · DC Fast", tone: "mint", x: 22, y: 33 },
+const fallbackStations: Station[] = [
+  { id: "STN-001", name: "KSEB Ernakulam Hub", area: "Kochi · Kerala", distance: "1.4 km", distanceKm: 1.4, drive: "4 min", reachingTime: "4 min", reachingMinutes: 4, wait: 4, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "4 / 6 free", type: "CCS · DC Fast", operator: "KSEB", status: "Operational", operational: true, tone: "mint", x: 68, y: 34, stationLat: 9.939, stationLon: 76.271, selected: true },
+  { id: "STN-002", name: "Zeon Marine Drive", area: "Kochi · Kerala", distance: "2.3 km", distanceKm: 2.3, drive: "6 min", reachingTime: "6 min", reachingMinutes: 6, wait: 7, price: "₹14/kWh", chargingRate: "Up to 60 kW", plugs: "3 / 6 free", type: "CCS · DC Fast", operator: "Zeon Charging", status: "Operational", operational: true, tone: "amber", x: 42, y: 56, stationLat: 9.972, stationLon: 76.276 },
+  { id: "STN-003", name: "Tata Power Edappally", area: "Kochi · Kerala", distance: "5.2 km", distanceKm: 5.2, drive: "12 min", reachingTime: "12 min", reachingMinutes: 12, wait: 11, price: "₹13/kWh", chargingRate: "Up to 60 kW", plugs: "2 / 6 free", type: "CCS · DC Fast", operator: "Tata Power", status: "Operational", operational: true, tone: "amber", x: 77, y: 66, stationLat: 10.025, stationLon: 76.308 },
 ];
 
 const initialTrace: TraceItem[] = [
   { tool: "get_driver_battery_status", detail: "local driver session", result: "18% battery · 74 km estimated range", status: "complete" },
-  { tool: "calculate_route_distance", detail: "New Delhi → nearby India stations", result: "Distances calculated from station coordinates", status: "complete" },
+  { tool: "calculate_route_distance", detail: "Live GPS → nearby India stations", result: "Distances & reaching times calculated from CSV coordinates", status: "complete" },
   { tool: "predict_station_wait_time", detail: "India dataset candidates", result: "Wait estimates calculated per compatible station", status: "complete" },
-  { tool: "recommendation_guardrail", detail: "reachability + plug compatibility", result: "India station selected by total stop time", status: "complete" },
+  { tool: "recommendation_guardrail", detail: "reachability + plug compatibility", result: "Nearest operational station selected by total stop time", status: "complete" },
 ];
 
 function MetricSkeleton() {
@@ -131,21 +149,6 @@ function Metric({ label, value, accent, sub }: { label: string; value: string; a
       <div className="metric-value" style={accent ? { color: accent } : undefined}>{value}</div>
       {sub && <div className="metric-sub">{sub}</div>}
     </div>
-  );
-}
-
-function StationMarker({ station, onSelect }: { station: Station; onSelect: (station: Station) => void }) {
-  return (
-    <button
-      className={`station-marker ${station.tone} ${station.selected ? "selected" : ""}`}
-      style={{ left: `${station.x}%`, top: `${station.y}%` }}
-      onClick={() => onSelect(station)}
-      aria-label={`Select ${station.name}`}
-    >
-      <span className="marker-pulse" />
-      <span className="marker-dot"><PlugZap size={13} strokeWidth={2.5} /></span>
-      <span className="marker-label">{station.wait}m</span>
-    </button>
   );
 }
 
@@ -167,30 +170,41 @@ function TraceRow({ item, index }: { item: TraceItem; index: number }) {
 
 export default function Home() {
   const [, navigate] = useLocation();
-  const [selectedId, setSelectedId] = useState("IN-0001");
+  const [selectedId, setSelectedId] = useState("STN-001");
   const [battery, setBattery] = useState(() => Number(localStorage.getItem("chargeflow-battery") ?? 18));
   const [vehicleName, setVehicleName] = useState(() => localStorage.getItem("chargeflow-vehicle") ?? "Polestar 2 Long Range");
   const [vehicleRangeKm, setVehicleRangeKm] = useState(() => Number(localStorage.getItem("chargeflow-range-km") ?? 0));
   const [profileName, setProfileName] = useState("ChargeFlow driver");
   const [preferredPlug, setPreferredPlug] = useState(() => localStorage.getItem("chargeflow-plug") ?? "CCS");
   const [locationContext, setLocationContext] = useState<LocationContext>(() => {
-    try { return JSON.parse(localStorage.getItem("chargeflow-location") ?? "") as LocationContext; } catch { return LOCATION_PRESETS[0]; }
+    try {
+      const parsed = JSON.parse(localStorage.getItem("chargeflow-location") ?? "") as LocationContext;
+      if (parsed && Number.isFinite(parsed.lat) && Number.isFinite(parsed.lon)) return parsed;
+    } catch {
+      // ignore invalid saved state
+    }
+    return LOCATION_PRESETS[0];
   });
+  const manualOverrideRef = useRef(false);
+  const gpsLiveRef = useRef(false);
+
   const [message, setMessage] = useState("");
   const [mobileNav, setMobileNav] = useState(false);
   const [traceOpen, setTraceOpen] = useState(true);
   const [trace, setTrace] = useState<TraceItem[]>(initialTrace);
   const [pythonStatus, setPythonStatus] = useState("connecting");
   const [pythonRecommendation, setPythonRecommendation] = useState<PythonRecommendation | null>(null);
-  const [networkStations, setNetworkStations] = useState<Station[]>(stations);
+  const [networkStations, setNetworkStations] = useState<Station[]>(fallbackStations);
   const [chatBusy, setChatBusy] = useState(false);
   const [alertSet, setAlertSet] = useState(false);
-  const [sortMode, setSortMode] = useState<"total" | "wait" | "price">("total");
+  const [sortMode, setSortMode] = useState<"total" | "reach" | "wait" | "price">("reach");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
   const [stationQuery, setStationQuery] = useState("");
   const [plugFilter, setPlugFilter] = useState<"all" | "CCS" | "Type 2">("all");
   const [waitFilter, setWaitFilter] = useState<"all" | "low" | "medium">("all");
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [nearbyModalOpen, setNearbyModalOpen] = useState(false);
+  const [recenterSignal, setRecenterSignal] = useState(0);
   const [refreshToken, setRefreshToken] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [vehicleLookupBusy, setVehicleLookupBusy] = useState(false);
@@ -204,37 +218,80 @@ export default function Home() {
   const [profilePhone, setProfilePhone] = useState("");
   const [locationOpen, setLocationOpen] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<"locating" | "active" | "denied" | "unavailable">("locating");
-  const [mapZoom, setMapZoom] = useState(1);
-  const [lastRefresh, setLastRefresh] = useState(() => new Date());
   const [networkSummary, setNetworkSummary] = useState<NetworkSummary | null>(null);
   const [stationsLoading, setStationsLoading] = useState(true);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [chatMessages, setChatMessages] = useState([
-    { from: "agent", text: "I’m watching Indian stations within range. Tell me where you are and what matters most right now.", time: "09:41" },
-    { from: "user", text: "I’m near Connaught Place, at 18%. I need a CCS charger and don’t want to wait too long.", time: "09:42" },
-    { from: "agent", text: "I found the quickest total stop: IOCL Rajokri Station. It’s 7 minutes away with a predicted 4 minute wait, and 4 CCS-compatible plugs are open.", time: "09:42" },
+    { from: "agent", text: "I’m watching Indian stations near your live coordinates. Ask me for the fastest reaching time or lowest cost stop.", time: "09:41" },
+    { from: "user", text: "Show me the fastest nearby CCS station with reaching time.", time: "09:42" },
+    { from: "agent", text: "All nearby stations are ranked live from your coordinates with driving reaching time, predicted wait, and open connectors.", time: "09:42" },
   ]);
 
   const selectedStation = useMemo(() => networkStations.find((station) => station.id === selectedId) ?? networkStations[0], [networkStations, selectedId]);
-  const totalStop = Number.parseInt(selectedStation.drive) + selectedStation.wait;
-  const driverMapPosition = useMemo(() => ({ left: "50%", top: "50%" }), [locationContext.lat, locationContext.lon]);
+  const selectedReachMinutes = selectedStation.reachingMinutes ?? (Number.parseInt(selectedStation.drive, 10) || 0);
+  const totalStop = selectedReachMinutes + Math.round(selectedStation.wait);
+
   const sortedStations = useMemo(() => [...networkStations]
-    .filter((station) => station.name.toLowerCase().includes(stationQuery.toLowerCase()) || station.area.toLowerCase().includes(stationQuery.toLowerCase()))
+    .filter((station) =>
+      station.name.toLowerCase().includes(stationQuery.toLowerCase()) ||
+      station.area.toLowerCase().includes(stationQuery.toLowerCase()) ||
+      (station.operator ?? "").toLowerCase().includes(stationQuery.toLowerCase())
+    )
     .filter((station) => plugFilter === "all" || station.type.includes(plugFilter))
     .filter((station) => waitFilter === "all" || (waitFilter === "low" ? station.wait <= 5 : station.wait > 5 && station.wait <= 12))
     .sort((a, b) => {
+      const aReach = a.reachingMinutes ?? (Number.parseInt(a.drive, 10) || 0);
+      const bReach = b.reachingMinutes ?? (Number.parseInt(b.drive, 10) || 0);
       const base = sortMode === "wait"
         ? a.wait - b.wait
-        : sortMode === "price"
-          ? Number.parseFloat(a.price.replace(/[^0-9.]/g, "")) - Number.parseFloat(b.price.replace(/[^0-9.]/g, ""))
-          : (Number.parseInt(a.drive) + a.wait) - (Number.parseInt(b.drive) + b.wait);
+        : sortMode === "reach"
+          ? aReach - bReach
+          : sortMode === "price"
+            ? Number.parseFloat(a.price.replace(/[^0-9.]/g, "")) - Number.parseFloat(b.price.replace(/[^0-9.]/g, ""))
+            : (aReach + a.wait) - (bReach + b.wait);
       return sortDirection === "asc" ? base : -base;
     }), [networkStations, sortMode, sortDirection, stationQuery, plugFilter, waitFilter]);
 
-  const showNotice = (text: string) => {
+  const showNotice = useCallback((text: string) => {
     setNotice(text);
     window.setTimeout(() => setNotice((current) => current === text ? "" : current), 3500);
-  };
+  }, []);
+
+  const applyGpsCoords = useCallback((latitude: number, longitude: number, announce = true) => {
+    const preset = nearestPreset(latitude, longitude);
+    gpsLiveRef.current = true;
+    setLocationContext({
+      label: `GPS · ${preset.city}`,
+      city: preset.city,
+      lat: latitude,
+      lon: longitude,
+    });
+    setGpsStatus("active");
+    setRecenterSignal((s) => s + 1);
+    if (announce) {
+      showNotice(`Live GPS updated near ${preset.city} (${latitude.toFixed(4)}, ${longitude.toFixed(4)}).`);
+    }
+  }, [showNotice]);
+
+  const refreshGpsLocation = useCallback(() => {
+    if (!navigator.geolocation) {
+      setGpsStatus("unavailable");
+      showNotice("Browser geolocation unavailable; choose a city preset above.");
+      return;
+    }
+    manualOverrideRef.current = false;
+    setGpsStatus("locating");
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        applyGpsCoords(coords.latitude, coords.longitude, true);
+      },
+      () => {
+        setGpsStatus("denied");
+        showNotice("Location access was denied; using selected city coordinates.");
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 },
+    );
+  }, [applyGpsCoords, showNotice]);
 
   const logout = async () => {
     const session = getSession();
@@ -251,19 +308,46 @@ export default function Home() {
   useEffect(() => { localStorage.setItem("chargeflow-favorites", JSON.stringify(favoriteIds)); }, [favoriteIds]);
   useEffect(() => { localStorage.setItem("chargeflow-recent-searches", JSON.stringify(recentSearches)); }, [recentSearches]);
   useEffect(() => { localStorage.setItem("chargeflow-route-history", JSON.stringify(routeHistory)); }, [routeHistory]);
+
   useEffect(() => {
-    if (!navigator.geolocation) { setGpsStatus("unavailable"); return; }
+    if (!navigator.geolocation) {
+      setGpsStatus("unavailable");
+      return;
+    }
+    let watchId: number | undefined;
     navigator.geolocation.getCurrentPosition(
       ({ coords }) => {
-        const preset = nearestPreset(coords.latitude, coords.longitude);
-        setLocationContext({ label: `GPS · ${preset.city}`, city: preset.city, lat: coords.latitude, lon: coords.longitude });
-        setGpsStatus("active");
-        showNotice(`Using your GPS location near ${preset.city}. Nearby stations updated.`);
+        if (!manualOverrideRef.current) {
+          applyGpsCoords(coords.latitude, coords.longitude, true);
+        }
       },
       () => setGpsStatus("denied"),
       { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 },
     );
-  }, []);
+    if (typeof navigator.geolocation.watchPosition === "function") {
+      watchId = navigator.geolocation.watchPosition(
+        ({ coords }) => {
+          if (manualOverrideRef.current) return;
+          setLocationContext((prev) => {
+            const movedKm = Math.hypot(coords.latitude - prev.lat, coords.longitude - prev.lon) * 111;
+            if (movedKm < 0.25 && gpsLiveRef.current) return prev;
+            const preset = nearestPreset(coords.latitude, coords.longitude);
+            gpsLiveRef.current = true;
+            return { label: `GPS · ${preset.city}`, city: preset.city, lat: coords.latitude, lon: coords.longitude };
+          });
+          setGpsStatus("active");
+        },
+        () => undefined,
+        { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 },
+      );
+    }
+    return () => {
+      if (watchId !== undefined && typeof navigator.geolocation.clearWatch === "function") {
+        navigator.geolocation.clearWatch(watchId);
+      }
+    };
+  }, [applyGpsCoords]);
+
   useEffect(() => {
     const session = getSession();
     if (!session) return;
@@ -276,9 +360,13 @@ export default function Home() {
       if (data.range_km) setVehicleRangeKm(data.range_km);
       setPreferredPlug(data.preferred_plug);
       setBattery(data.battery_percent);
-      setLocationContext({ label: data.city, city: data.city, lat: data.lat, lon: data.lon });
+      if (!gpsLiveRef.current && !manualOverrideRef.current && Number.isFinite(data.lat) && Number.isFinite(data.lon)) {
+        const preset = nearestPreset(data.lat, data.lon);
+        setLocationContext({ label: data.city || preset.city, city: data.city || preset.city, lat: data.lat, lon: data.lon });
+      }
     }).catch(() => undefined);
   }, []);
+
   useEffect(() => {
     const query = stationQuery.trim();
     if (!query) return;
@@ -290,12 +378,18 @@ export default function Home() {
     const loadPythonRecommendation = async () => {
       try {
         const healthResponse = await fetch(`${PYTHON_API_BASE}/health`);
-        if (!healthResponse.ok) throw new Error("Python API unavailable");
+        if (!healthResponse.ok) throw new Error("API unavailable");
         setPythonStatus("connected");
         const response = await fetch(`${PYTHON_API_BASE}/recommend`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ battery_percent: battery, preferred_plug: preferredPlug, driver_lat: locationContext.lat, driver_lon: locationContext.lon, city: locationContext.city }),
+          body: JSON.stringify({
+            battery_percent: battery,
+            preferred_plug: preferredPlug,
+            driver_lat: locationContext.lat,
+            driver_lon: locationContext.lon,
+            city: locationContext.city,
+          }),
         });
         if (response.ok) {
           const data = (await response.json()) as PythonRecommendation & { trace?: ApiTrace[] };
@@ -309,51 +403,79 @@ export default function Home() {
     };
     void loadPythonRecommendation();
   }, [battery, preferredPlug, locationContext]);
+
   useEffect(() => {
     const loadStations = async () => {
       try {
-        const response = await fetch(`${PYTHON_API_BASE}/stations?limit=12&city=${encodeURIComponent(locationContext.city)}`);
+        const params = new URLSearchParams({
+          limit: "24",
+          lat: String(locationContext.lat),
+          lon: String(locationContext.lon),
+          city: locationContext.city,
+        });
+        const response = await fetch(`${PYTHON_API_BASE}/stations?${params.toString()}`);
         if (!response.ok) return;
         const rows = (await response.json()) as Array<Record<string, unknown>>;
-        const mapped: Station[] = rows.slice(0, 12).map((row, index) => ({
-          id: String(row.id ?? `IN-${index + 1}`),
-          name: String(row.name ?? "Indian charging station"),
-          area: `${String(row.city ?? "India")} · ${String(row.state ?? "")}`,
-          distance: String(row.distance ?? "—"),
-          drive: `${String(row.drive_minutes ?? 0)} min`,
-          wait: Number(row.wait ?? 0),
-          price: String(row.price ?? "₹12/kWh"),
-          chargingRate: String(row.charging_rate ?? "Up to 60 kW"),
-          plugs: String(row.plugs ?? "—"),
-          type: String(row.type ?? "CCS"),
-          address: String(row.address ?? `${String(row.city ?? "India")}, ${String(row.state ?? "")}`),
-          connectors: String(row.plugs ?? "—"),
-          occupancy: row.current_occupancy !== undefined ? `${String(row.current_occupancy)} occupied` : "Live occupancy unavailable",
-          stationLat: Number(row.lat),
-          stationLon: Number(row.lon),
-          tone: index % 3 === 0 ? "mint" : index % 3 === 1 ? "amber" : "coral",
-          x: [68, 42, 77, 22, 58, 33, 83, 14, 52, 28, 72, 45][index] ?? 50,
-          y: [34, 56, 66, 33, 21, 72, 44, 58, 78, 42, 17, 86][index] ?? 50,
-          selected: index === 0,
-        }));
-        if (mapped.length > 0) setNetworkStations(mapped);
+        const mapped: Station[] = rows.slice(0, 24).map((row, index) => {
+          const wait = Number(row.wait ?? 0);
+          const driveMin = Number(row.drive_minutes ?? 0);
+          const tone: "mint" | "amber" | "coral" = wait <= 5 ? "mint" : wait <= 12 ? "amber" : "coral";
+          const cityText = String(row.city ?? "India");
+          const stateText = String(row.state ?? "");
+          const areaText = stateText && stateText !== cityText ? `${cityText} · ${stateText}` : cityText;
+          return {
+            id: String(row.id ?? `STN-${index + 1}`),
+            name: String(row.name ?? "Indian charging station"),
+            area: areaText,
+            distance: String(row.distance ?? "—"),
+            distanceKm: Number(row.distance_km ?? 0),
+            drive: `${driveMin} min`,
+            reachingTime: String(row.reaching_time ?? `${driveMin} min`),
+            reachingMinutes: driveMin,
+            wait,
+            price: String(row.price ?? "₹12/kWh"),
+            chargingRate: String(row.charging_rate ?? "Up to 60 kW"),
+            plugs: String(row.plugs ?? "—"),
+            type: String(row.type ?? "CCS"),
+            operator: String(row.operator ?? "ChargeFlow Partner"),
+            status: String(row.status ?? "Operational"),
+            operational: row.operational !== false,
+            address: String(row.address ?? areaText),
+            connectors: String(row.plugs ?? "—"),
+            occupancy: row.current_occupancy !== undefined ? `${String(row.current_occupancy)} occupied` : "Live occupancy ready",
+            stationLat: Number(row.lat),
+            stationLon: Number(row.lon),
+            tone,
+            x: [68, 42, 77, 22, 58, 33, 83, 14, 52, 28, 72, 45][index % 12] ?? 50,
+            y: [34, 56, 66, 33, 21, 72, 44, 58, 78, 42, 17, 86][index % 12] ?? 50,
+            selected: index === 0,
+          };
+        });
+        if (mapped.length > 0) {
+          setNetworkStations(mapped);
+          setSelectedId((prev) => mapped.some((m) => m.id === prev) ? prev : mapped[0].id);
+        }
       } catch {
-        // Keep fallback stations visible when the local API is unavailable.
+        // Keep fallback stations visible when API is temporarily unavailable.
       } finally {
         setStationsLoading(false);
       }
     };
     const loadSummary = async () => {
       try {
-        const response = await fetch(`${PYTHON_API_BASE}/network/summary?city=${encodeURIComponent(locationContext.city)}`);
+        const params = new URLSearchParams({
+          lat: String(locationContext.lat),
+          lon: String(locationContext.lon),
+          city: locationContext.city,
+        });
+        const response = await fetch(`${PYTHON_API_BASE}/network/summary?${params.toString()}`);
         if (response.ok) setNetworkSummary((await response.json()) as NetworkSummary);
       } catch {
-        // Keep the last known summary while the API reconnects.
+        // Keep last known summary while API reconnects.
       } finally {
         setSummaryLoading(false);
       }
     };
-    setLastRefresh(new Date());
     void loadStations();
     void loadSummary();
   }, [locationContext, refreshToken]);
@@ -366,11 +488,32 @@ export default function Home() {
   const selectStation = (station: Station) => { setSelectedId(station.id); setDetailsOpen(true); };
   const toggleFavorite = (stationId: string) => setFavoriteIds((current) => current.includes(stationId) ? current.filter((id) => id !== stationId) : [...current, stationId]);
   const recordRoute = (station: Station) => {
-    const record: RouteRecord = { id: `${station.id}-${Date.now()}`, stationId: station.id, stationName: station.name, city: locationContext.city, wait: station.wait, distance: station.distance, createdAt: new Date().toISOString() };
+    const reach = station.reachingTime ?? station.drive;
+    const record: RouteRecord = {
+      id: `${station.id}-${Date.now()}`,
+      stationId: station.id,
+      stationName: station.name,
+      city: locationContext.city,
+      wait: station.wait,
+      distance: station.distance,
+      reachingTime: reach,
+      createdAt: new Date().toISOString(),
+    };
     setRouteHistory((current) => [record, ...current.filter((item) => item.stationId !== station.id)].slice(0, 8));
-    window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${station.name}, ${station.address ?? station.area}`)}`, "_blank", "noopener,noreferrer");
+    setSelectedId(station.id);
+    setRecenterSignal((s) => s + 1);
+    setNearbyModalOpen(false);
+    setDetailsOpen(false);
+    showNotice(`Route active to ${station.name} (${station.distance} · ${reach} reaching time).`);
   };
-  const refreshNetwork = () => { setRefreshing(true); setRefreshToken((token) => token + 1); window.setTimeout(() => setRefreshing(false), 650); showNotice("Network availability refreshed."); };
+  const refreshNetwork = () => {
+    setRefreshing(true);
+    setRefreshToken((token) => token + 1);
+    setRecenterSignal((s) => s + 1);
+    window.setTimeout(() => setRefreshing(false), 650);
+    showNotice("Nearby network and reaching times refreshed.");
+  };
+
   const saveQuickProfile = async () => {
     const session = getSession();
     if (!session) return;
@@ -387,7 +530,8 @@ export default function Home() {
       setVehicleName(selectedLookup.vehicle_name); setVehicleRangeKm(selectedLookup.range_km ?? 0); setSettingsOpen(false); showNotice(`Verified ${selectedLookup.vehicle_name}; battery and range updated.`);
     } catch (cause) { showNotice(cause instanceof Error ? cause.message : "Vehicle lookup failed; try again."); } finally { setVehicleLookupBusy(false); }
   };
-  const setTableSort = (mode: "total" | "wait" | "price") => {
+
+  const setTableSort = (mode: "total" | "reach" | "wait" | "price") => {
     if (sortMode === mode) setSortDirection((direction) => direction === "asc" ? "desc" : "asc");
     else { setSortMode(mode); setSortDirection("asc"); }
   };
@@ -409,11 +553,28 @@ export default function Home() {
       if (data.trace) setTrace(data.trace.map((item) => ({ tool: item.tool_name, detail: JSON.stringify(item.args), result: item.result, status: "complete" })));
       setChatMessages((current) => [...current, { from: "agent", text: data.answer ?? "I could not calculate a recommendation right now.", time: "now" }]);
     } catch {
-      setChatMessages((current) => [...current, { from: "agent", text: "The Python backend is offline. Start it with pnpm dev:all and try again.", time: "now" }]);
+      setChatMessages((current) => [...current, { from: "agent", text: "The ChargeFlow intelligence backend is temporarily offline. Refresh in a moment and try again.", time: "now" }]);
     } finally {
       setChatBusy(false);
     }
   };
+
+  const mapMarkers = useMemo(() =>
+    networkStations
+      .filter((station) => Number.isFinite(station.stationLat) && Number.isFinite(station.stationLon))
+      .map((station) => ({
+        id: station.id,
+        position: { lat: station.stationLat!, lng: station.stationLon! },
+        title: station.name,
+        label: station.reachingTime ?? station.drive,
+        reachingTime: station.reachingTime ?? station.drive,
+        distance: station.distance,
+        waitMinutes: station.wait,
+        operator: station.operator,
+        tone: station.tone,
+        selected: station.id === selectedId,
+      })),
+  [networkStations, selectedId]);
 
   return (
     <div className="app-shell">
@@ -427,21 +588,60 @@ export default function Home() {
         </div>
         <nav className={`topnav ${mobileNav ? "open" : ""}`}>
           <button className="nav-link active" onClick={() => showNotice("Live network is the active workspace.")}><Activity size={15} /> Live network</button>
+          <button className="nav-link" onClick={() => setNearbyModalOpen(true)}><Radar size={15} /> Nearby stations</button>
           <button className="nav-link" onClick={() => document.querySelector(".chat-panel")?.scrollIntoView({ behavior: "smooth" })}><MessageSquareText size={15} /> Agent console</button>
-          <button className="nav-link" onClick={() => showNotice(`Python API status: ${pythonStatus}. Recommendations are dataset-backed.`)}><Gauge size={15} /> Model health</button>
+          <button className="nav-link" onClick={() => showNotice(`Network API status: ${pythonStatus}. Using Kaggle India EV dataset.`)}><Gauge size={15} /> Model health</button>
         </nav>
         <div className="top-actions">
-          <div className="live-chip"><span className="live-dot" /> India network live</div>
-          <button className="icon-button" onClick={() => showNotice("ChargeFlow recommends reachable stations, predicts wait time, and explains each choice.")} aria-label="Help"><CircleHelp size={18} /></button>
+          <div className="live-chip"><span className="live-dot" /> {gpsStatus === "active" ? "Live GPS on" : "India network live"}</div>
+          <button className="icon-button" onClick={() => showNotice("ChargeFlow tracks your live location, predicts reaching time & wait, and explains each stop.")} aria-label="Help"><CircleHelp size={18} /></button>
           <button className="icon-button" onClick={() => setSettingsOpen((open) => !open)} aria-label="Settings"><Settings2 size={18} /></button>
           <button className="avatar" aria-label="Open your account menu" aria-expanded={profileMenuOpen} onClick={() => setProfileMenuOpen((open) => !open)}>{(profileName || "IN").split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase()}</button>
           <button className="menu-button" onClick={() => setMobileNav((open) => !open)} aria-label="Toggle navigation">{mobileNav ? <X size={20} /> : <Menu size={20} />}</button>
         </div>
       </header>
 
-      {notice && <div className="app-notice" role="status">{notice}</div>}{vehicleLookupBusy && <div className="vehicle-lookup-overlay"><LoadingDots label="Checking vehicle specifications" /><p>Searching trusted EV data for battery capacity and range.</p></div>}
-      {profileMenuOpen && <div className="profile-menu" role="menu"><div className="profile-menu-head"><div className="avatar profile-menu-avatar">{(profileName || "IN").split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase()}</div><div><strong>{profileName || "ChargeFlow driver"}</strong><span>{getSession()?.email ?? "Your account"}</span></div></div><div className="profile-summary"><div><span>Vehicle</span><strong>{vehicleName}</strong></div><div><span>Connector</span><strong>{preferredPlug}</strong></div><div><span>Location</span><strong>{locationContext.city}</strong></div>{profilePhone && <div><span>Phone</span><strong>{profilePhone}</strong></div>}</div><button className="profile-menu-action" onClick={() => { setProfileMenuOpen(false); navigate("/profile"); }}><Settings2 size={15} /> View and edit profile <ArrowUpRight size={13} /></button><div className="profile-menu-divider" /><div className="profile-menu-label">Need help?</div><a className="profile-support-link" href={`tel:${SUPPORT_PHONE.replace(/[^+\d]/g, "")}`}><Phone size={14} /><span><strong>Call helpline</strong><small>{SUPPORT_PHONE}</small></span></a><a className="profile-support-link" href={`mailto:${SUPPORT_EMAIL}?subject=ChargeFlow%20support%20request`}><Mail size={14} /><span><strong>Email support</strong><small>{SUPPORT_EMAIL}</small></span></a><button className="profile-menu-signout" onClick={() => void logout()}><LogOut size={14} /> Sign out</button></div>}
-      {settingsOpen && <div className="settings-popover"><div className="eyebrow">Driver settings</div><label>Vehicle name<input value={vehicleName} onChange={(event) => setVehicleName(event.target.value)} /></label><label>Preferred plug<select value={preferredPlug} onChange={(event) => setPreferredPlug(event.target.value)}><option value="CCS">CCS</option><option value="Type 2">Type 2</option><option value="NACS">NACS</option></select></label><button onClick={() => void saveQuickProfile()}>Save settings</button><button className="profile-link" onClick={() => navigate("/profile")}>Open account profile <ArrowUpRight size={13} /></button></div>}
+      {notice && <div className="app-notice" role="status">{notice}</div>}
+      {vehicleLookupBusy && <div className="vehicle-lookup-overlay"><LoadingDots label="Checking vehicle specifications" /><p>Searching trusted EV data for battery capacity and range.</p></div>}
+
+      {profileMenuOpen && (
+        <div className="profile-menu" role="menu">
+          <div className="profile-menu-head">
+            <div className="avatar profile-menu-avatar">{(profileName || "IN").split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase()}</div>
+            <div><strong>{profileName || "ChargeFlow driver"}</strong><span>{getSession()?.email ?? "Your account"}</span></div>
+          </div>
+          <div className="profile-summary">
+            <div><span>Vehicle</span><strong>{vehicleName}</strong></div>
+            <div><span>Connector</span><strong>{preferredPlug}</strong></div>
+            <div><span>Location</span><strong>{locationContext.city}</strong></div>
+            {profilePhone && <div><span>Phone</span><strong>{profilePhone}</strong></div>}
+          </div>
+          <button className="profile-menu-action" onClick={() => { setProfileMenuOpen(false); navigate("/profile"); }}><Settings2 size={15} /> View and edit profile <ArrowUpRight size={13} /></button>
+          <button className="profile-menu-action" style={{ marginTop: 8 }} onClick={() => { setProfileMenuOpen(false); navigate("/automations"); }}><BellRingIcon /> Manage automations <ArrowUpRight size={13} /></button>
+          <div className="profile-menu-divider" />
+          <div className="profile-menu-label">Need help?</div>
+          <a className="profile-support-link" href={`tel:${SUPPORT_PHONE.replace(/[^+\d]/g, "")}`}><Phone size={14} /><span><strong>Call helpline</strong><small>{SUPPORT_PHONE}</small></span></a>
+          <a className="profile-support-link" href={`mailto:${SUPPORT_EMAIL}?subject=ChargeFlow%20support%20request`}><Mail size={14} /><span><strong>Email support</strong><small>{SUPPORT_EMAIL}</small></span></a>
+          <button className="profile-menu-signout" onClick={() => void logout()}><LogOut size={14} /> Sign out</button>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <div className="settings-popover">
+          <div className="eyebrow">Driver settings</div>
+          <label>Vehicle name<input value={vehicleName} onChange={(event) => setVehicleName(event.target.value)} /></label>
+          <label>Preferred plug
+            <select value={preferredPlug} onChange={(event) => setPreferredPlug(event.target.value)}>
+              <option value="CCS">CCS</option>
+              <option value="Type 2">Type 2</option>
+              <option value="NACS">NACS</option>
+            </select>
+          </label>
+          <button onClick={() => void saveQuickProfile()}>Save settings</button>
+          <button className="profile-link" onClick={() => navigate("/profile")}>Open account profile <ArrowUpRight size={13} /></button>
+        </div>
+      )}
+
       <div className="workspace">
         <aside className="sidebar">
           <div className="sidebar-heading">
@@ -458,9 +658,24 @@ export default function Home() {
           </div>
           <div className="sidebar-section">
             <div className="section-label">Current context</div>
-            <button className="context-row" onClick={() => showNotice(gpsStatus === "active" ? `GPS coordinates: ${locationContext.lat.toFixed(5)}, ${locationContext.lon.toFixed(5)}` : "Allow location access to find nearby stations.")}><div className="context-icon mint"><LocateFixed size={16} /></div><div><strong>{gpsStatus === "active" ? "Your GPS location" : locationContext.label}</strong><span>{locationContext.city}, India</span></div><ChevronRight size={15} className="context-chevron" /></button>
-            <button className="context-row" onClick={() => showNotice("Arrival window set to 10 minutes with flexible arrival.")}><div className="context-icon blue"><Clock3 size={16} /></div><div><strong>Leaving in 10 min</strong><span>Arrival window is flexible</span></div><ChevronRight size={15} className="context-chevron" /></button>
-            <button className="context-row" onClick={() => showNotice("CCS is the active preferred connector.")}><div className="context-icon amber"><PlugZap size={16} /></div><div><strong>CCS preferred</strong><span>Open to NACS with adapter</span></div><ChevronRight size={15} className="context-chevron" /></button>
+            <button className="context-row" onClick={() => setNearbyModalOpen(true)}>
+              <div className="context-icon mint"><LocateFixed size={16} /></div>
+              <div>
+                <strong>{gpsStatus === "active" ? "Your live GPS location" : locationContext.label}</strong>
+                <span>{locationContext.lat.toFixed(4)}, {locationContext.lon.toFixed(4)} · Tap for nearby</span>
+              </div>
+              <ChevronRight size={15} className="context-chevron" />
+            </button>
+            <button className="context-row" onClick={() => showNotice(`Fastest nearby station reaching time: ${networkStations[0]?.reachingTime ?? networkStations[0]?.drive ?? "—"}`)}>
+              <div className="context-icon blue"><Clock3 size={16} /></div>
+              <div><strong>Fastest reach: {networkStations[0]?.reachingTime ?? networkStations[0]?.drive ?? "—"}</strong><span>{networkStations[0]?.distance ?? "—"} to nearest hub</span></div>
+              <ChevronRight size={15} className="context-chevron" />
+            </button>
+            <button className="context-row" onClick={() => showNotice(`${preferredPlug} is the active preferred connector.`)}>
+              <div className="context-icon amber"><PlugZap size={16} /></div>
+              <div><strong>{preferredPlug} preferred</strong><span>Open to NACS with adapter</span></div>
+              <ChevronRight size={15} className="context-chevron" />
+            </button>
           </div>
           <div className="sidebar-section range-section">
             <div className="section-label">Battery level <span className="sim-badge">LOCAL</span></div>
@@ -473,64 +688,246 @@ export default function Home() {
 
         <main className="main-content">
           <div className="main-heading">
-            <div><div className="eyebrow">India network <span className="heading-separator">/</span> New Delhi context</div><h1>Find your clearest charge <span className="wave">✦</span></h1><p>Real stations from your India dataset, ranked for this trip.</p></div>
-            <div className="location-picker"><button className="location-button" onClick={() => setLocationOpen((open) => !open)}><Crosshair size={16} /> {locationContext.label} <ChevronDown size={15} /></button>{locationOpen && <div className="location-menu"><button onClick={() => { navigator.geolocation?.getCurrentPosition(({ coords }) => { const preset = nearestPreset(coords.latitude, coords.longitude); setLocationContext({ label: `GPS · ${preset.city}`, city: preset.city, lat: coords.latitude, lon: coords.longitude }); setGpsStatus("active"); setLocationOpen(false); showNotice("GPS location refreshed."); }, () => { setGpsStatus("denied"); showNotice("Location permission was denied."); }); }}>Use my GPS location<span>{gpsStatus === "active" ? `${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}` : "Allow browser location access"}</span></button>{LOCATION_PRESETS.map((preset) => <button key={preset.label} onClick={() => { setLocationContext(preset); setLocationOpen(false); showNotice(`Location changed to ${preset.label}.`); }}>{preset.label}<span>{preset.city}</span></button>)}</div>}</div>
+            <div>
+              <div className="eyebrow">India network <span className="heading-separator">/</span> {locationContext.city} context</div>
+              <h1>Find your clearest charge <span className="wave">✦</span></h1>
+              <p>Live GPS location matched with the India Kaggle EV dataset, ranked by reaching time and wait.</p>
+            </div>
+            <div className="location-picker">
+              <button className="location-button" onClick={() => setLocationOpen((open) => !open)}>
+                <Crosshair size={16} /> {locationContext.label} <ChevronDown size={15} />
+              </button>
+              {locationOpen && (
+                <div className="location-menu">
+                  <button onClick={() => { setLocationOpen(false); refreshGpsLocation(); }}>
+                    Use my live GPS location
+                    <span>{gpsStatus === "active" ? `${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}` : "Allow browser location access"}</span>
+                  </button>
+                  {LOCATION_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      onClick={() => {
+                        manualOverrideRef.current = true;
+                        gpsLiveRef.current = false;
+                        setLocationContext(preset);
+                        setLocationOpen(false);
+                        setRecenterSignal((s) => s + 1);
+                        showNotice(`Location set to ${preset.label}. Nearby stations updated.`);
+                      }}
+                    >
+                      {preset.label}
+                      <span>{preset.city}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
+
           <div className="metrics-row">
             {summaryLoading && !networkSummary ? <><MetricSkeleton /><MetricSkeleton /><MetricSkeleton /></> : <>
-              <Metric label="Stations in range" value={String(networkSummary?.station_count ?? networkStations.length)} sub={`${networkSummary?.low_wait_count ?? 0} with low wait`} />
-              <Metric label="Network wait" value={`${networkSummary?.average_wait ?? "—"} min`} accent="#1e9b77" sub={`Avg. ₹${networkSummary?.average_price ?? "—"}/kWh`} />
+              <Metric label="Nearby stations" value={String(networkSummary?.station_count ?? networkStations.length)} sub={`${networkSummary?.low_wait_count ?? 0} with low wait`} />
+              <Metric label="Fastest reach / wait" value={`${networkSummary?.nearest_reaching_time ?? selectedStation.reachingTime ?? selectedStation.drive}`} accent="#1e9b77" sub={`Avg. wait ${networkSummary?.average_wait ?? "—"} min · ₹${networkSummary?.average_price ?? "—"}/kWh`} />
               <Metric label="Open connectors" value={`${networkSummary?.open_connectors ?? "—"} / ${networkSummary?.total_connectors ?? "—"}`} sub="Across nearby hubs" />
             </>}
           </div>
 
           <section className="map-card">
-            <div className="card-header map-header"><div><div className="eyebrow">Live station map</div><h2>Nearby charging network</h2></div><div className="map-actions"><button className="map-control" onClick={() => setTraceOpen(true)}><Layers3 size={15} /> Layers</button><button className="map-control" onClick={() => setSelectedId(networkStations[0]?.id ?? "IN-0001")}><LocateFixed size={15} /> Recenter</button></div></div>
-            <div className="map-canvas real-map-canvas"><MapView className="h-full" initialCenter={{ lat: locationContext.lat, lng: locationContext.lon }} initialZoom={12} userLocation={{ lat: locationContext.lat, lng: locationContext.lon }} markers={networkStations.filter((station) => Number.isFinite(station.stationLat) && Number.isFinite(station.stationLon)).map((station) => ({ id: station.id, position: { lat: station.stationLat!, lng: station.stationLon! }, title: `${station.name} · ${Math.round(station.wait)} min predicted wait · ${station.chargingRate} · ${station.price}`, label: `${Math.round(station.wait)}m` }))} /></div>
-            <div className="map-footer"><span><span className="refresh-dot" /> {gpsStatus === "active" ? `${locationContext.lat.toFixed(5)}, ${locationContext.lon.toFixed(5)}` : gpsStatus === "locating" ? "Locating you…" : "GPS unavailable"}</span><span>Nearby stations use your coordinates</span><button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button><button onClick={() => document.getElementById("station-comparison")?.scrollIntoView({ behavior: "smooth" })}>View all 12 stations <ArrowUpRight size={14} /></button></div>
+            <div className="card-header map-header">
+              <div>
+                <div className="eyebrow">Live GPS &amp; station map</div>
+                <h2>Nearby charging network</h2>
+              </div>
+              <div className="map-actions">
+                <button className="map-control map-control-primary" onClick={() => setNearbyModalOpen(true)}>
+                  <Radar size={15} /> Nearby stations ({networkStations.length})
+                </button>
+                <button className="map-control" onClick={() => setTraceOpen(true)}>
+                  <Layers3 size={15} /> Trace
+                </button>
+                <button className="map-control" onClick={() => { setRecenterSignal((s) => s + 1); refreshGpsLocation(); }}>
+                  <LocateFixed size={15} /> Recenter GPS
+                </button>
+              </div>
+            </div>
+            <div className="map-canvas real-map-canvas">
+              <MapView
+                className="h-full"
+                initialCenter={{ lat: locationContext.lat, lng: locationContext.lon }}
+                initialZoom={12}
+                userLocation={{ lat: locationContext.lat, lng: locationContext.lon }}
+                markers={mapMarkers}
+                selectedStationId={selectedId}
+                recenterSignal={recenterSignal}
+                onSelectStation={(id) => {
+                  const found = networkStations.find((item) => item.id === id);
+                  if (found) selectStation(found);
+                }}
+              />
+            </div>
+            <div className="map-footer">
+              <span><span className="refresh-dot" /> {gpsStatus === "active" ? `Live GPS: ${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}` : `${locationContext.label}: ${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}`}</span>
+              <span>Live reaching times from coordinates</span>
+              <button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button>
+              <button onClick={() => setNearbyModalOpen(true)}>Open nearby model <ArrowUpRight size={14} /></button>
+            </div>
           </section>
 
           <section className="stations-section" id="station-comparison">
-            <div className="section-title-row"><div><div className="eyebrow">Station comparison</div><h2>Best options for this trip</h2></div><button className="sort-button" onClick={() => setTableSort(sortMode)}>Sorted by {sortMode === "total" ? "total stop time" : sortMode === "wait" ? "predicted wait" : "energy price"} {sortDirection === "asc" ? "↑" : "↓"}</button></div>
-            <div className="station-toolbar"><label className="station-search"><span>⌕</span><input value={stationQuery} onChange={(event) => setStationQuery(event.target.value)} placeholder="Search stations or areas" aria-label="Search stations or areas" /></label><select value={plugFilter} onChange={(event) => setPlugFilter(event.target.value as typeof plugFilter)} aria-label="Filter by connector"><option value="all">All connectors</option><option value="CCS">CCS</option><option value="Type 2">Type 2</option></select><select value={waitFilter} onChange={(event) => setWaitFilter(event.target.value as typeof waitFilter)} aria-label="Filter by wait"><option value="all">Any wait</option><option value="low">Low wait ≤ 5m</option><option value="medium">Up to 12m</option></select><button className="history-button" onClick={() => setHistoryOpen((open) => !open)}><Route size={13} /> Trips {routeHistory.length}</button></div>
+            <div className="section-title-row">
+              <div>
+                <div className="eyebrow">Station comparison</div>
+                <h2>Best options for this trip</h2>
+              </div>
+              <button className="sort-button" onClick={() => setTableSort(sortMode)}>
+                Sorted by {sortMode === "reach" ? "reaching time" : sortMode === "total" ? "total stop time" : sortMode === "wait" ? "predicted wait" : "energy price"} {sortDirection === "asc" ? "↑" : "↓"}
+              </button>
+            </div>
+            <div className="station-toolbar">
+              <label className="station-search"><span>⌕</span><input value={stationQuery} onChange={(event) => setStationQuery(event.target.value)} placeholder="Search stations, operators, or cities" aria-label="Search stations or areas" /></label>
+              <select value={plugFilter} onChange={(event) => setPlugFilter(event.target.value as typeof plugFilter)} aria-label="Filter by connector"><option value="all">All connectors</option><option value="CCS">CCS</option><option value="Type 2">Type 2</option></select>
+              <select value={waitFilter} onChange={(event) => setWaitFilter(event.target.value as typeof waitFilter)} aria-label="Filter by wait"><option value="all">Any wait</option><option value="low">Low wait ≤ 5m</option><option value="medium">Up to 12m</option></select>
+              <button className="history-button" onClick={() => setHistoryOpen((open) => !open)}><Route size={13} /> Trips {routeHistory.length}</button>
+            </div>
             {recentSearches.length > 0 && <div className="recent-searches"><span>Recent</span>{recentSearches.map((query) => <button key={query} onClick={() => setStationQuery(query)}>{query}</button>)}</div>}
             <div className="station-table">
-              <div className="station-table-head"><button onClick={() => setTableSort("total")}>Station</button><button onClick={() => setTableSort("total")}>Distance</button><button onClick={() => setTableSort("wait")}>Predicted wait {sortMode === "wait" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button><button onClick={() => setTableSort("price")}>Rate / price {sortMode === "price" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button><span /></div>
+              <div className="station-table-head">
+                <button onClick={() => setTableSort("total")}>Station</button>
+                <button onClick={() => setTableSort("reach")}>Distance / Reach {sortMode === "reach" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button>
+                <button onClick={() => setTableSort("wait")}>Predicted wait {sortMode === "wait" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button>
+                <button onClick={() => setTableSort("price")}>Rate / price {sortMode === "price" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button>
+                <span />
+              </div>
               {stationsLoading ? <>{Array.from({ length: 4 }, (_, index) => <StationRowSkeleton key={index} />)}</> : sortedStations.length > 0 ? sortedStations.map((station, index) => (
                 <button key={station.id} className={`station-row ${station.id === selectedId ? "active" : ""}`} onClick={() => selectStation(station)}>
-                  <span className="station-name-cell"><span className={`mini-station-icon ${station.tone}`}><PlugZap size={14} /></span><span><strong>{station.name}</strong><small>{station.area} <b>{station.type}</b></small></span>{index === 0 && <span className="best-pill">BEST</span>}</span>
-                  <span>{station.distance}<small>{station.drive} drive</small></span>
-                  <span><strong className={`wait-text ${station.tone}`}>{station.wait} min</strong><small>predicted</small></span>
+                  <span className="station-name-cell">
+                    <span className={`mini-station-icon ${station.tone}`}><PlugZap size={14} /></span>
+                    <span><strong>{station.name}</strong><small>{station.area} <b>{station.type}</b></small></span>
+                    {index === 0 && <span className="best-pill">BEST</span>}
+                  </span>
+                  <span><strong>{station.reachingTime ?? station.drive}</strong><small>{station.distance} away</small></span>
+                  <span><strong className={`wait-text ${station.tone}`}>{Math.round(station.wait)} min</strong><small>predicted wait</small></span>
                   <span>{station.chargingRate}<small>{station.price} energy</small></span>
                   <span><ChevronRight size={16} /></span>
                 </button>
               )) : <div className="station-empty">No stations match these filters.</div>}
             </div>
-            {historyOpen && <div className="trip-history"><div className="trip-history-heading"><div><div className="eyebrow">Trip history</div><h3>Recent routes</h3></div><button onClick={() => setRouteHistory([])} disabled={routeHistory.length === 0}>Clear</button></div>{routeHistory.length === 0 ? <p className="history-empty">Your routed stations will appear here.</p> : routeHistory.map((route) => <button className="history-row" key={route.id} onClick={() => { const station = networkStations.find((item) => item.id === route.stationId); if (station) selectStation(station); }}><span className="history-icon"><Route size={14} /></span><span><strong>{route.stationName}</strong><small>{route.city} · {new Date(route.createdAt).toLocaleDateString()}</small></span><span>{route.distance}</span></button>)}</div>}
+            {historyOpen && (
+              <div className="trip-history">
+                <div className="trip-history-heading"><div><div className="eyebrow">Trip history</div><h3>Recent routes</h3></div><button onClick={() => setRouteHistory([])} disabled={routeHistory.length === 0}>Clear</button></div>
+                {routeHistory.length === 0 ? <p className="history-empty">Your routed stations will appear here.</p> : routeHistory.map((route) => (
+                  <button className="history-row" key={route.id} onClick={() => { const station = networkStations.find((item) => item.id === route.stationId); if (station) selectStation(station); }}>
+                    <span className="history-icon"><Route size={14} /></span>
+                    <span><strong>{route.stationName}</strong><small>{route.city} · {route.reachingTime ?? "—"} · {new Date(route.createdAt).toLocaleDateString()}</small></span>
+                    <span>{route.distance}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
         </main>
 
-        {detailsOpen && <div className="station-drawer-backdrop" onClick={() => setDetailsOpen(false)}><aside className="station-drawer" role="dialog" aria-modal="true" aria-label={`${selectedStation.name} details`} onClick={(event) => event.stopPropagation()}><div className="drawer-header"><div><div className="eyebrow">Station details</div><h2>{selectedStation.name}</h2></div><div className="drawer-actions"><button className={`favorite-button ${favoriteIds.includes(selectedStation.id) ? "is-favorite" : ""}`} onClick={() => toggleFavorite(selectedStation.id)} aria-label={favoriteIds.includes(selectedStation.id) ? "Remove favorite" : "Add favorite"}><Star size={17} fill={favoriteIds.includes(selectedStation.id) ? "currentColor" : "none"} /></button><button className="drawer-close" onClick={() => setDetailsOpen(false)} aria-label="Close station details"><X size={18} /></button></div></div><div className="drawer-area"><MapPin size={14} /> {selectedStation.address ?? selectedStation.area}</div><div className="drawer-status"><span className={`mini-station-icon ${selectedStation.tone}`}><PlugZap size={15} /></span><div><strong>{selectedStation.type}</strong><span>{selectedStation.occupancy ?? "Live occupancy unavailable"}</span></div><span className={`wait-text ${selectedStation.tone}`}>{Math.round(selectedStation.wait)} min predicted wait</span></div><div className="drawer-grid"><div><span>Open connectors</span><strong>{selectedStation.connectors ?? selectedStation.plugs}</strong></div><div><span>Charging rate</span><strong>{selectedStation.chargingRate}</strong></div><div><span>Energy price</span><strong>{selectedStation.price}</strong></div><div><span>Distance</span><strong>{selectedStation.distance}</strong></div><div><span>Drive time</span><strong>{selectedStation.drive}</strong></div></div><div className="drawer-note"><ShieldCheck size={15} /> Wait is predicted from current occupancy, connector count, hour, and day. Availability is based on the latest India network refresh.</div><button className="primary-action" onClick={() => recordRoute(selectedStation)}><Navigation size={16} fill="currentColor" /> Start route <ArrowUpRight size={15} /></button></aside></div>}
+        {detailsOpen && (
+          <div className="station-drawer-backdrop" onClick={() => setDetailsOpen(false)}>
+            <aside className="station-drawer" role="dialog" aria-modal="true" aria-label={`${selectedStation.name} details`} onClick={(event) => event.stopPropagation()}>
+              <div className="drawer-header">
+                <div><div className="eyebrow">Station details</div><h2>{selectedStation.name}</h2></div>
+                <div className="drawer-actions">
+                  <button className={`favorite-button ${favoriteIds.includes(selectedStation.id) ? "is-favorite" : ""}`} onClick={() => toggleFavorite(selectedStation.id)} aria-label={favoriteIds.includes(selectedStation.id) ? "Remove favorite" : "Add favorite"}><Star size={17} fill={favoriteIds.includes(selectedStation.id) ? "currentColor" : "none"} /></button>
+                  <button className="drawer-close" onClick={() => setDetailsOpen(false)} aria-label="Close station details"><X size={18} /></button>
+                </div>
+              </div>
+              <div className="drawer-area"><MapPin size={14} /> {selectedStation.address ?? selectedStation.area}</div>
+              <div className="drawer-status">
+                <span className={`mini-station-icon ${selectedStation.tone}`}><PlugZap size={15} /></span>
+                <div><strong>{selectedStation.type}</strong><span>{selectedStation.operator ?? "ChargeFlow Partner"} · {selectedStation.status ?? "Operational"}</span></div>
+                <span className={`wait-text ${selectedStation.tone}`}>{Math.round(selectedStation.wait)} min predicted wait</span>
+              </div>
+              <div className="drawer-grid">
+                <div><span>Reaching time</span><strong>{selectedStation.reachingTime ?? selectedStation.drive}</strong></div>
+                <div><span>Distance</span><strong>{selectedStation.distance}</strong></div>
+                <div><span>Open connectors</span><strong>{selectedStation.connectors ?? selectedStation.plugs}</strong></div>
+                <div><span>Charging rate</span><strong>{selectedStation.chargingRate}</strong></div>
+                <div><span>Energy price</span><strong>{selectedStation.price}</strong></div>
+                <div><span>Total stop</span><strong>{totalStop} min</strong></div>
+              </div>
+              <div className="drawer-note"><ShieldCheck size={15} /> Reaching time and wait estimate are computed live from your current GPS coordinates and the India Kaggle EV dataset.</div>
+              <button className="primary-action" onClick={() => recordRoute(selectedStation)}><Navigation size={16} fill="currentColor" /> Start route <ArrowUpRight size={15} /></button>
+            </aside>
+          </div>
+        )}
+
+        <NearbyStationsModal
+          open={nearbyModalOpen}
+          onClose={() => setNearbyModalOpen(false)}
+          stations={networkStations}
+          locationLabel={locationContext.label}
+          city={locationContext.city}
+          lat={locationContext.lat}
+          lon={locationContext.lon}
+          gpsStatus={gpsStatus}
+          onRefreshGps={refreshGpsLocation}
+          onFocusStation={(id) => {
+            setSelectedId(id);
+            setRecenterSignal((s) => s + 1);
+            showNotice("Centered map on selected station.");
+          }}
+          onInspectStation={(id) => {
+            setSelectedId(id);
+            setDetailsOpen(true);
+          }}
+          onStartRoute={(id) => {
+            const st = networkStations.find((item) => item.id === id);
+            if (st) recordRoute(st);
+          }}
+        />
 
         <aside className="right-rail">
           <div className="recommendation-panel">
-            <div className="recommendation-top"><div className="recommendation-label"><Sparkles size={15} /> AI recommendation <span className="local-badge">PYTHON API {pythonStatus.toUpperCase()}</span></div><span className="confidence-badge">94% confident</span></div>
-            <div className="recommendation-title"><h2>{pythonRecommendation?.recommendation?.name ?? selectedStation.name}</h2><div className="selection-check"><ShieldCheck size={15} /> Reachable</div></div>
+            <div className="recommendation-top"><div className="recommendation-label"><Sparkles size={15} /> AI recommendation <span className="local-badge">API {pythonStatus.toUpperCase()}</span></div><span className="confidence-badge">94% confident</span></div>
+            <div className="recommendation-title"><h2>{selectedStation.name}</h2><div className="selection-check"><ShieldCheck size={15} /> Reachable</div></div>
             <div className="recommendation-area"><MapPin size={14} /> {selectedStation.area} <span>·</span> {selectedStation.distance} away</div>
-            <div className="recommendation-stats"><div><div className="big-stat">{Math.round(selectedStation.wait)}<small>min</small></div><span>predicted wait</span></div><div><div className="big-stat">{totalStop}<small>min</small></div><span>total stop time</span></div><div><div className="big-stat">{selectedStation.plugs.split(" ")[0]}<small> open</small></div><span>connectors</span></div></div><div className="recommendation-rate"><Zap size={14} /> {selectedStation.chargingRate} charging · {selectedStation.price}</div>
-            <div className="recommendation-reason"><div className="reason-icon"><Lightbulb size={17} /></div><p><strong>Why this one?</strong> {pythonRecommendation?.reason ?? "The shortest total stop time in your reachable set. It beats the cheaper option while keeping you on CCS."}</p></div>
+            <div className="recommendation-stats">
+              <div><div className="big-stat">{selectedReachMinutes}<small>min</small></div><span>reaching time</span></div>
+              <div><div className="big-stat">{Math.round(selectedStation.wait)}<small>min</small></div><span>predicted wait</span></div>
+              <div><div className="big-stat">{totalStop}<small>min</small></div><span>total stop</span></div>
+            </div>
+            <div className="recommendation-rate"><Zap size={14} /> {selectedStation.plugs} · {selectedStation.chargingRate} · {selectedStation.price}</div>
+            <div className="recommendation-reason"><div className="reason-icon"><Lightbulb size={17} /></div><p><strong>Why this one?</strong> {pythonRecommendation?.reason ?? "The shortest reaching and total stop time in your reachable set from live coordinates."}</p></div>
             <button className="primary-action" onClick={() => recordRoute(selectedStation)}><Navigation size={16} fill="currentColor" /> Start route to {selectedStation.name} <ArrowUpRight size={15} /></button>
             <button className="secondary-action" onClick={() => setAlertSet((current) => !current)}><TimerReset size={15} /> {alertSet ? "Arrival alert set" : "Set a 10-minute arrival alert"}</button>
           </div>
 
-          <div className="alternative-panel"><div className="panel-title"><h3>Worth considering</h3><button onClick={() => showNotice("Alternative stations are ranked by price and total stop time.")} aria-label="Explain alternative"><ArrowUpRight size={15} /></button></div><div className="alternative-card"><div className="alternative-head"><div><strong>{pythonRecommendation?.alternative?.name ?? "Lower-cost alternative"}</strong><span>Lower energy price</span></div><span className="price-tag">₹8/kWh</span></div><div className="alternative-meta"><span><Clock3 size={13} /> predicted wait</span><span><Route size={13} /> route available</span></div><div className="tradeoff"><TrendingDown size={14} /> Compare price before routing</div></div></div>
+          <div className="alternative-panel">
+            <div className="panel-title"><h3>Worth considering</h3><button onClick={() => setNearbyModalOpen(true)} aria-label="Compare nearby stations"><ArrowUpRight size={15} /></button></div>
+            <div className="alternative-card">
+              <div className="alternative-head">
+                <div><strong>{pythonRecommendation?.alternative?.name ?? networkStations[1]?.name ?? "Lower-cost alternative"}</strong><span>{pythonRecommendation?.alternative?.distance ? `${pythonRecommendation.alternative.distance} away` : "Nearby backup option"}</span></div>
+                <span className="price-tag">{pythonRecommendation?.alternative?.price ?? networkStations[1]?.price ?? "₹10/kWh"}</span>
+              </div>
+              <div className="alternative-meta"><span><Clock3 size={13} /> {networkStations[1]?.reachingTime ?? "—"} reach</span><span><Route size={13} /> {networkStations[1]?.wait ?? "—"}m wait</span></div>
+              <div className="tradeoff"><TrendingDown size={14} /> Compare in Nearby Stations modal</div>
+            </div>
+          </div>
 
-              <div className="trace-panel"><button className="trace-heading" onClick={() => setTraceOpen((open) => !open)}><div><div className="trace-heading-label"><GitBranch size={15} /> Inspectable reasoning</div><h3>Agent trace <span>· {trace.length} tool calls</span></h3></div>{traceOpen ? <ChevronDown size={17} /> : <ChevronRight size={17} />}</button>{traceOpen && <div className="trace-list">{trace.map((item, index) => <TraceRow key={`${item.tool}-${index}`} item={item} index={index} />)}<div className="trace-footer"><span>Live FastAPI trace</span><button onClick={() => showNotice(JSON.stringify(trace.map((item) => item.tool)))} aria-label="View raw JSON">View raw JSON <ArrowUpRight size={13} /></button></div></div>}</div>
+          <div className="trace-panel">
+            <button className="trace-heading" onClick={() => setTraceOpen((open) => !open)}><div><div className="trace-heading-label"><GitBranch size={15} /> Inspectable reasoning</div><h3>Agent trace <span>· {trace.length} tool calls</span></h3></div>{traceOpen ? <ChevronDown size={17} /> : <ChevronRight size={17} />}</button>
+            {traceOpen && <div className="trace-list">{trace.map((item, index) => <TraceRow key={`${item.tool}-${index}`} item={item} index={index} />)}<div className="trace-footer"><span>Live coordinate trace</span><button onClick={() => showNotice(JSON.stringify(trace.map((item) => item.tool)))} aria-label="View raw JSON">View raw JSON <ArrowUpRight size={13} /></button></div></div>}
+          </div>
 
-          <div className="chat-panel"><div className="chat-panel-heading"><div className="assistant-avatar"><Sparkles size={15} /></div><div><h3>Ask the agent</h3><span>FastAPI recommendation service</span></div><span className="local-badge">{pythonStatus.toUpperCase()}</span></div><div className="chat-messages">{chatMessages.map((chat, index) => <div key={`${chat.time}-${index}`} className={`chat-message ${chat.from}`}><div className="chat-bubble">{chat.text}</div><span>{chat.time}</span></div>)}</div><div className="quick-prompts"><button onClick={() => setMessage("What if I’m willing to drive 5 more minutes?")}>Drive farther</button><button onClick={() => setMessage("Find the cheapest option")}>Find cheapest</button></div><form className="chat-input-wrap" onSubmit={submitMessage}><input value={message} onChange={(event) => setMessage(event.target.value)} placeholder={chatBusy ? "Asking the India network..." : "Ask a follow-up..."} aria-label="Ask a follow-up question" disabled={chatBusy} /><button type="submit" aria-label="Send message" disabled={chatBusy}><Send size={16} /></button></form></div>
+          <div className="chat-panel">
+            <div className="chat-panel-heading"><div className="assistant-avatar"><Sparkles size={15} /></div><div><h3>Ask the agent</h3><span>Live recommendation service</span></div><span className="local-badge">{pythonStatus.toUpperCase()}</span></div>
+            <div className="chat-messages">{chatMessages.map((chat, index) => <div key={`${chat.time}-${index}`} className={`chat-message ${chat.from}`}><div className="chat-bubble">{chat.text}</div><span>{chat.time}</span></div>)}</div>
+            <div className="quick-prompts"><button onClick={() => setMessage("What is the fastest reaching time near me?")}>Fastest reach</button><button onClick={() => setMessage("Find the cheapest option")}>Find cheapest</button></div>
+            <form className="chat-input-wrap" onSubmit={submitMessage}><input value={message} onChange={(event) => setMessage(event.target.value)} placeholder={chatBusy ? "Asking the India network..." : "Ask a follow-up..."} aria-label="Ask a follow-up question" disabled={chatBusy} /><button type="submit" aria-label="Send message" disabled={chatBusy}><Send size={16} /></button></form>
+          </div>
         </aside>
       </div>
-      <footer className="app-footer"><span><span className="footer-spark">✦</span> ChargeFlow intelligence layer</span><span>India dataset connected <span className="footer-separator">·</span> <button onClick={() => showNotice("Recommendations combine plug compatibility, reachability, drive time, and predicted wait.")}>Read the methodology</button></span><span>Python API <i className="footer-status" /> {pythonStatus}</span></footer>
+      <footer className="app-footer"><span><span className="footer-spark">✦</span> ChargeFlow intelligence layer</span><span>Kaggle India EV dataset connected <span className="footer-separator">·</span> <button onClick={() => setNearbyModalOpen(true)}>Open nearby model</button></span><span>Network API <i className="footer-status" /> {pythonStatus}</span></footer>
     </div>
   );
+}
+
+function BellRingIcon() {
+  return <Activity size={15} />;
 }

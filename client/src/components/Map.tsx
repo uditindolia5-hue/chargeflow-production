@@ -1,188 +1,227 @@
-/**
- * GOOGLE MAPS FRONTEND INTEGRATION - ESSENTIAL GUIDE
- *
- * USAGE FROM PARENT COMPONENT:
- * ======
- *
- * const mapRef = useRef<google.maps.Map | null>(null);
- *
- * <MapView
- *   initialCenter={{ lat: 40.7128, lng: -74.0060 }}
- *   initialZoom={15}
- *   onMapReady={(map) => {
- *     mapRef.current = map; // Store to control map from parent anytime, google map itself is in charge of the re-rendering, not react state.
- * </MapView>
- *
- * ======
- * Available Libraries and Core Features:
- * -------------------------------
- * 📍 MARKER (from `marker` library)
- * - Attaches to map using { map, position }
- * new google.maps.marker.AdvancedMarkerElement({
- *   map,
- *   position: { lat: 37.7749, lng: -122.4194 },
- *   title: "San Francisco",
- * });
- *
- * -------------------------------
- * 🏢 PLACES (from `places` library)
- * - Does not attach directly to map; use data with your map manually.
- * const place = new google.maps.places.Place({ id: PLACE_ID });
- * await place.fetchFields({ fields: ["displayName", "location"] });
- * map.setCenter(place.location);
- * new google.maps.marker.AdvancedMarkerElement({ map, position: place.location });
- *
- * -------------------------------
- * 🧭 GEOCODER (from `geocoding` library)
- * - Standalone service; manually apply results to map.
- * const geocoder = new google.maps.Geocoder();
- * geocoder.geocode({ address: "New York" }, (results, status) => {
- *   if (status === "OK" && results[0]) {
- *     map.setCenter(results[0].geometry.location);
- *     new google.maps.marker.AdvancedMarkerElement({
- *       map,
- *       position: results[0].geometry.location,
- *     });
- *   }
- * });
- *
- * -------------------------------
- * 📐 GEOMETRY (from `geometry` library)
- * - Pure utility functions; not attached to map.
- * const dist = google.maps.geometry.spherical.computeDistanceBetween(p1, p2);
- *
- * -------------------------------
- * 🛣️ ROUTES (from `routes` library)
- * - Combines DirectionsService (standalone) + DirectionsRenderer (map-attached)
- * const directionsService = new google.maps.DirectionsService();
- * const directionsRenderer = new google.maps.DirectionsRenderer({ map });
- * directionsService.route(
- *   { origin, destination, travelMode: "DRIVING" },
- *   (res, status) => status === "OK" && directionsRenderer.setDirections(res)
- * );
- *
- * -------------------------------
- * 🌦️ MAP LAYERS (attach directly to map)
- * - new google.maps.TrafficLayer().setMap(map);
- * - new google.maps.TransitLayer().setMap(map);
- * - new google.maps.BicyclingLayer().setMap(map);
- *
- * -------------------------------
- * ✅ SUMMARY
- * - “map-attached” → AdvancedMarkerElement, DirectionsRenderer, Layers.
- * - “standalone” → Geocoder, DirectionsService, DistanceMatrixService, ElevationService.
- * - “data-only” → Place, Geometry utilities.
- */
-
-/// <reference types="@types/google.maps" />
-
 import { useEffect, useRef } from "react";
-import { usePersistFn } from "@/hooks/usePersistFn";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
 import { cn } from "@/lib/utils";
 
-declare global {
-  interface Window {
-    google?: typeof google;
-  }
-}
-
-const API_KEY = import.meta.env.VITE_FRONTEND_FORGE_API_KEY;
-const FORGE_BASE_URL =
-  import.meta.env.VITE_FRONTEND_FORGE_API_URL ||
-  "https://forge.butterfly-effect.dev";
-const MAPS_PROXY_URL = `${FORGE_BASE_URL}/v1/maps/proxy`;
-
-function loadMapScript() {
-  return new Promise(resolve => {
-    const script = document.createElement("script");
-    script.src = `${MAPS_PROXY_URL}/maps/api/js?key=${API_KEY}&v=weekly&libraries=marker,places,geocoding,geometry`;
-    script.async = true;
-    script.crossOrigin = "anonymous";
-    script.onload = () => {
-      resolve(null);
-      script.remove(); // Clean up immediately
-    };
-    script.onerror = () => {
-      console.error("Failed to load Google Maps script");
-    };
-    document.head.appendChild(script);
-  });
-}
+export type MapStationMarker = {
+  id: string;
+  position: { lat: number; lng: number };
+  title: string;
+  label?: string;
+  reachingTime?: string;
+  distance?: string;
+  waitMinutes?: number;
+  operator?: string;
+  tone?: "mint" | "amber" | "coral";
+  selected?: boolean;
+};
 
 interface MapViewProps {
   className?: string;
-  initialCenter?: google.maps.LatLngLiteral;
+  initialCenter?: { lat: number; lng: number };
   initialZoom?: number;
-  onMapReady?: (map: google.maps.Map) => void;
-  markers?: Array<{ id: string; position: google.maps.LatLngLiteral; title: string; label?: string }>;
-  userLocation?: google.maps.LatLngLiteral;
+  onMapReady?: (map: L.Map) => void;
+  markers?: MapStationMarker[];
+  userLocation?: { lat: number; lng: number };
+  selectedStationId?: string;
+  recenterSignal?: number;
+  onSelectStation?: (stationId: string) => void;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 export function MapView({
   className,
-  initialCenter = { lat: 37.7749, lng: -122.4194 },
+  initialCenter = { lat: 9.9312, lng: 76.2673 },
   initialZoom = 12,
   onMapReady,
   markers = [],
   userLocation,
+  selectedStationId,
+  recenterSignal = 0,
+  onSelectStation,
 }: MapViewProps) {
-  const mapContainer = useRef<HTMLDivElement>(null);
-  const map = useRef<google.maps.Map | null>(null);
-  const stationMarkers = useRef<google.maps.Marker[]>([]);
-  const userMarker = useRef<google.maps.Marker | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const lastFittedOriginRef = useRef<string>("");
+  const onSelectRef = useRef(onSelectStation);
+  onSelectRef.current = onSelectStation;
 
-  const updateMarkers = () => {
-    if (!map.current || !window.google?.maps) return;
-    stationMarkers.current.forEach((marker) => marker.setMap(null));
-    stationMarkers.current = markers.map((item) => new window.google!.maps.Marker({
-      map: map.current,
-      position: item.position,
-      title: item.title,
-      label: item.label,
-    }));
-    if (userMarker.current) userMarker.current.setMap(null);
-    if (userLocation) {
-      userMarker.current = new window.google.maps.Marker({
-        map: map.current,
-        position: userLocation,
-        title: "Your current GPS location",
-        label: "You",
-        zIndex: 1000,
-      });
-      map.current.setCenter(userLocation);
-    }
-  };
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
 
-  const init = usePersistFn(async () => {
-    await loadMapScript();
-    if (!mapContainer.current) {
-      console.error("Map container not found");
-      return;
-    }
-    map.current = new window.google.maps.Map(mapContainer.current, {
+    const map = L.map(containerRef.current, {
+      center: [initialCenter.lat, initialCenter.lng],
       zoom: initialZoom,
-      center: initialCenter,
-      mapTypeControl: true,
-      fullscreenControl: true,
       zoomControl: true,
-      streetViewControl: true,
-      mapId: "DEMO_MAP_ID",
+      attributionControl: true,
     });
-    if (onMapReady) {
-      onMapReady(map.current);
+
+    const primaryTiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      maxZoom: 19,
+    });
+    primaryTiles.addTo(map);
+
+    const group = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    layerGroupRef.current = group;
+
+    const invalidateTimer = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 60);
+
+    const observer = new ResizeObserver(() => {
+      map.invalidateSize();
+    });
+    observer.observe(containerRef.current);
+
+    if (onMapReady) onMapReady(map);
+
+    return () => {
+      window.clearTimeout(invalidateTimer);
+      observer.disconnect();
+      map.remove();
+      mapRef.current = null;
+      layerGroupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = layerGroupRef.current;
+    if (!map || !group) return;
+
+    map.invalidateSize();
+    group.clearLayers();
+
+    const boundsPoints: L.LatLngExpression[] = [];
+
+    if (userLocation && Number.isFinite(userLocation.lat) && Number.isFinite(userLocation.lng)) {
+      const userPos: L.LatLngExpression = [userLocation.lat, userLocation.lng];
+      boundsPoints.push(userPos);
+
+      L.circle(userPos, {
+        radius: 650,
+        color: "#1f9c78",
+        fillColor: "#1f9c78",
+        fillOpacity: 0.12,
+        weight: 1.5,
+        dashArray: "4 4",
+      }).addTo(group);
+
+      const userIcon = L.divIcon({
+        className: "cf-user-pin-wrap",
+        html: `<div class="cf-user-pin"><span class="cf-user-pulse"></span><span class="cf-user-dot"></span><span class="cf-user-tag">You · Live</span></div>`,
+        iconSize: [94, 32],
+        iconAnchor: [14, 16],
+      });
+
+      L.marker(userPos, { icon: userIcon, zIndexOffset: 1000 })
+        .bindPopup(
+          `<div class="cf-popup"><strong>Your Live Location</strong><div>${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}</div></div>`
+        )
+        .addTo(group);
     }
-    updateMarkers();
-  });
+
+    let selectedMarkerPos: L.LatLngExpression | null = null;
+
+    markers.forEach((item, index) => {
+      if (!Number.isFinite(item.position.lat) || !Number.isFinite(item.position.lng)) return;
+      const pos: L.LatLngExpression = [item.position.lat, item.position.lng];
+      if (index < 6) boundsPoints.push(pos);
+
+      const isSelected = item.id === selectedStationId || item.selected;
+      if (isSelected) selectedMarkerPos = pos;
+
+      const tone = item.tone ?? "mint";
+      const badgeText = item.reachingTime ? `${item.reachingTime}` : item.label ?? `${Math.round(item.waitMinutes ?? 4)}m`;
+
+      const stationIcon = L.divIcon({
+        className: "cf-station-pin-wrap",
+        html: `<div class="cf-station-pin ${tone} ${isSelected ? "is-selected" : ""}"><span class="cf-station-dot">⚡</span><span class="cf-station-badge">${escapeHtml(badgeText)}</span></div>`,
+        iconSize: [96, 30],
+        iconAnchor: [15, 15],
+      });
+
+      const marker = L.marker(pos, {
+        icon: stationIcon,
+        zIndexOffset: isSelected ? 700 : 300,
+      });
+
+      marker.bindPopup(
+        `<div class="cf-popup">
+          <strong>${escapeHtml(item.title)}</strong>
+          <div class="cf-popup-meta">
+            <span>Reaching time: <b>${escapeHtml(item.reachingTime ?? "—")}</b></span>
+            <span>Distance: <b>${escapeHtml(item.distance ?? "—")}</b></span>
+            <span>Pred. wait: <b>${Math.round(item.waitMinutes ?? 0)} min</b></span>
+          </div>
+        </div>`
+      );
+
+      marker.on("click", () => {
+        onSelectRef.current?.(item.id);
+      });
+
+      marker.addTo(group);
+    });
+
+    if (userLocation && selectedMarkerPos) {
+      L.polyline([[userLocation.lat, userLocation.lng], selectedMarkerPos], {
+        color: "#1f9c78",
+        weight: 2.5,
+        opacity: 0.78,
+        dashArray: "6 6",
+      }).addTo(group);
+    }
+
+    const originKey = userLocation
+      ? `${userLocation.lat.toFixed(2)},${userLocation.lng.toFixed(2)}:${markers[0]?.id ?? ""}`
+      : "";
+
+    if (boundsPoints.length >= 2 && lastFittedOriginRef.current !== originKey) {
+      const bounds = L.latLngBounds(boundsPoints);
+      map.fitBounds(bounds, { padding: [46, 46], maxZoom: 13 });
+      lastFittedOriginRef.current = originKey;
+    } else if (userLocation && lastFittedOriginRef.current !== originKey) {
+      map.setView([userLocation.lat, userLocation.lng], initialZoom);
+      lastFittedOriginRef.current = originKey;
+    }
+  }, [markers, userLocation, selectedStationId, initialZoom]);
 
   useEffect(() => {
-    init();
-  }, [init]);
-
-  useEffect(() => {
-    updateMarkers();
-  }, [markers, userLocation]);
+    const map = mapRef.current;
+    if (!map || !userLocation) return;
+    if (recenterSignal > 0) {
+      map.invalidateSize();
+      const nearbyPoints: L.LatLngExpression[] = [[userLocation.lat, userLocation.lng]];
+      markers.slice(0, 4).forEach((m) => {
+        if (Number.isFinite(m.position.lat) && Number.isFinite(m.position.lng)) {
+          nearbyPoints.push([m.position.lat, m.position.lng]);
+        }
+      });
+      if (nearbyPoints.length >= 2) {
+        map.fitBounds(L.latLngBounds(nearbyPoints), { padding: [46, 46], maxZoom: 13, animate: true });
+      } else {
+        map.setView([userLocation.lat, userLocation.lng], initialZoom, { animate: true });
+      }
+    }
+  }, [recenterSignal, userLocation?.lat, userLocation?.lng]);
 
   return (
-    <div ref={mapContainer} className={cn("w-full h-[500px]", className)} />
+    <div
+      ref={containerRef}
+      data-testid="live-station-map"
+      className={cn("cf-map-mount", className)}
+      style={{ width: "100%", height: "100%", minHeight: "320px" }}
+    />
   );
 }
