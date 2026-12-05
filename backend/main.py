@@ -9,8 +9,6 @@ import base64
 import hmac
 import sqlite3
 import time
-import smtplib
-from email.message import EmailMessage
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 from math import asin, cos, radians, sin, sqrt
@@ -22,12 +20,6 @@ from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-try:
-    import psycopg
-    from psycopg.rows import dict_row
-except ImportError:
-    psycopg = None
-    dict_row = None
 
 def load_local_env() -> None:
     env_path = Path(__file__).resolve().parents[1] / ".env.local"
@@ -262,94 +254,24 @@ def lookup_vehicle_details(vehicle_name: str) -> dict[str, Any]:
     return selected
 
 
-class PostgresCursor:
-    def __init__(self, cursor: Any):
-        self.cursor = cursor
-        self.lastrowid: int | None = None
-
-    def execute(self, query: str, params: tuple[Any, ...] = ()) -> "PostgresCursor":
-        normalized = query.replace("?", "%s")
-        if normalized.lstrip().upper().startswith("INSERT INTO AUTOMATION_RULES") and "RETURNING" not in normalized.upper():
-            normalized += " RETURNING id"
-        self.cursor.execute(normalized, params)
-        if normalized.upper().endswith("RETURNING ID"):
-            row = self.cursor.fetchone()
-            self.lastrowid = row["id"] if row else None
-        return self
-
-    def fetchone(self) -> Any:
-        return self.cursor.fetchone()
-
-    def fetchall(self) -> list[Any]:
-        return self.cursor.fetchall()
-
-
-class PostgresConnection:
-    def __init__(self, connection: Any):
-        self.connection = connection
-
-    def __enter__(self) -> "PostgresConnection":
-        return self
-
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        if exc_type:
-            self.connection.rollback()
-        self.connection.close()
-
-    def execute(self, query: str, params: tuple[Any, ...] = ()) -> PostgresCursor:
-        cursor = self.connection.cursor()
-        return PostgresCursor(cursor).execute(query, params)
-
-    def commit(self) -> None:
-        self.connection.commit()
-
-
-def _postgres_schema(connection: PostgresConnection) -> None:
-    statements = [
-        "CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at BIGINT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at BIGINT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh DOUBLE PRECISION NOT NULL DEFAULT 78, range_km DOUBLE PRECISION NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat DOUBLE PRECISION NOT NULL DEFAULT 28.6139, lon DOUBLE PRECISION NOT NULL DEFAULT 77.209, updated_at BIGINT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS admin_audit (id BIGSERIAL PRIMARY KEY, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at BIGINT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS automation_rules (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at BIGINT, last_status TEXT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS automation_events (id BIGSERIAL PRIMARY KEY, rule_id BIGINT NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL)",
-    ]
-    for statement in statements:
-        connection.execute(statement)
-    connection.commit()
-
-
 def auth_db() -> Any:
-    database_url = os.getenv("CHARGEFLOW_DATABASE_URL", "").strip()
-    if not database_url:
-        legacy_url = os.getenv("DATABASE_URL", "").strip()
-        if legacy_url.startswith(("postgres://", "postgresql://")):
-            database_url = legacy_url
-    if database_url:
-        if psycopg is None or dict_row is None:
-            raise RuntimeError("CHARGEFLOW_DATABASE_URL is configured but psycopg is not installed")
-        connection = PostgresConnection(psycopg.connect(database_url, row_factory=dict_row))
-        _postgres_schema(connection)
-    else:
-        if os.getenv("NODE_ENV", "").lower() == "production":
-            raise RuntimeError("CHARGEFLOW_DATABASE_URL must be configured in production; Render Free does not persist local files")
-        AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(AUTH_DB_PATH)
-        connection.row_factory = sqlite3.Row
-        connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
-        if "active" not in columns: connection.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-        if "updated_at" not in columns: connection.execute("ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
-        if "phone" not in columns: connection.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
-        if "email_verified" not in columns: connection.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
-        connection.execute("CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
-        connection.execute("CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
-        profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
-        if "range_km" not in profile_columns: connection.execute("ALTER TABLE profiles ADD COLUMN range_km REAL NOT NULL DEFAULT 0")
-        connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, range_km REAL NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
-        connection.execute("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at INTEGER NOT NULL)")
-        connection.execute("CREATE TABLE IF NOT EXISTS automation_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_status TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
-        connection.execute("CREATE TABLE IF NOT EXISTS automation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)")
+    AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(AUTH_DB_PATH)
+    connection.row_factory = sqlite3.Row
+    connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+    if "active" not in columns: connection.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+    if "updated_at" not in columns: connection.execute("ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+    if "phone" not in columns: connection.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+    if "email_verified" not in columns: connection.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
+    connection.execute("CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+    profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
+    if "range_km" not in profile_columns: connection.execute("ALTER TABLE profiles ADD COLUMN range_km REAL NOT NULL DEFAULT 0")
+    connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, range_km REAL NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS automation_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_status TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS automation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)")
     # Remove only the two shipped local demo identities. Real configured accounts
     # and user-created accounts are never removed by this cleanup.
     connection.execute("DELETE FROM profiles WHERE email IN ('user@chargeflow.local', 'admin@chargeflow.local')")
@@ -392,26 +314,6 @@ def verify_turnstile(token: str | None, remote_ip: str | None = None) -> None:
         raise HTTPException(status_code=503, detail="Cloudflare verification is temporarily unavailable")
     if not result.get("success"):
         raise HTTPException(status_code=400, detail="Cloudflare could not verify this request")
-
-def send_verification_email(email: str, name: str, token: str) -> bool:
-    host, sender = os.getenv("CHARGEFLOW_SMTP_HOST", "").strip(), os.getenv("CHARGEFLOW_SMTP_FROM", "").strip()
-    if not host or not sender:
-        return False
-    port = int(os.getenv("CHARGEFLOW_SMTP_PORT", "587"))
-    frontend = os.getenv("CHARGEFLOW_FRONTEND_URL", "https://chargeyourev.com").rstrip("/")
-    message = EmailMessage()
-    message["Subject"] = "Verify your ChargeFlow email"
-    message["From"], message["To"] = sender, email
-    message.set_content(f"Hi {name},\n\nVerify your ChargeFlow account: {frontend}/python-api/auth/verify-email?token={token}\n\nThis link expires in 24 hours.")
-    try:
-        with smtplib.SMTP(host, port, timeout=15) as server:
-            if os.getenv("CHARGEFLOW_SMTP_TLS", "true").lower() == "true": server.starttls()
-            username, password = os.getenv("CHARGEFLOW_SMTP_USERNAME", ""), os.getenv("CHARGEFLOW_SMTP_PASSWORD", "")
-            if username and password: server.login(username, password)
-            server.send_message(message)
-        return True
-    except Exception:
-        return False
 
 def configured_accounts() -> dict[str, dict[str, str]]:
     accounts: dict[str, dict[str, str]] = {}
@@ -544,11 +446,6 @@ def login(request: LoginRequest) -> dict[str, str]:
     account = next((value | {"role": value.get("role", role)} for role, value in configured_accounts().items() if value["email"].lower() == normalized_email and (verify_password(request.password, value["password"]) if value.get("hashed") else secrets.compare_digest(value["password"], request.password))), None)
     if not account:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    if os.getenv("CHARGEFLOW_EMAIL_VERIFICATION_REQUIRED", "false").lower() == "true":
-        with auth_db() as connection:
-            row = connection.execute("SELECT email_verified FROM users WHERE email = ?", (normalized_email,)).fetchone()
-        if row is not None and not bool(row["email_verified"]):
-            raise HTTPException(status_code=403, detail="Verify your email address before signing in")
     token = create_session(normalized_email, account["role"], account.get("name", ""))
     return {"token": token, "email": normalized_email, "role": account["role"]}
 
@@ -564,20 +461,8 @@ def register(request: RegisterRequest) -> dict[str, str]:
         raise HTTPException(status_code=409, detail="An account with this email already exists")
     with auth_db() as connection:
         now = int(time.time())
-        verification_required = os.getenv("CHARGEFLOW_EMAIL_VERIFICATION_REQUIRED", "false").lower() == "true"
-        connection.execute("INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, ?, ?, ?)", (normalized_email, request.name.strip(), hash_password(request.password), 0 if verification_required else 1, now, now))
-        if verification_required:
-            verification_token = secrets.token_urlsafe(32)
-            connection.execute("INSERT INTO email_verifications (token, email, expires_at) VALUES (?, ?, ?)", (verification_token, normalized_email, now + 86400))
+        connection.execute("INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, 1, ?, ?)", (normalized_email, request.name.strip(), hash_password(request.password), now, now))
         connection.commit()
-    if verification_required:
-        if not send_verification_email(normalized_email, request.name.strip(), verification_token):
-            with auth_db() as connection:
-                connection.execute("DELETE FROM email_verifications WHERE email = ?", (normalized_email,))
-                connection.execute("DELETE FROM users WHERE email = ?", (normalized_email,))
-                connection.commit()
-            raise HTTPException(status_code=503, detail="Email verification is not configured. Add SMTP settings before enabling required verification.")
-        return {"verification_required": "true", "email": normalized_email, "role": "user"}
     token = create_session(normalized_email, "user", request.name.strip())
     return {"token": token, "email": normalized_email, "role": "user"}
 
@@ -674,7 +559,7 @@ def google_callback(request: Request, code: str, state: str):
             connection.commit()
     except Exception as error:
         print(f"[Auth] Google account persistence failed: {type(error).__name__}")
-        raise HTTPException(status_code=503, detail="Account storage is unavailable. Configure a valid PostgreSQL CHARGEFLOW_DATABASE_URL in Render.") from error
+        raise HTTPException(status_code=503, detail="Account storage is temporarily unavailable on the Render service. Please try again.") from error
     token = create_session(email, "user", name)
     frontend = callback_frontend_url(request)
     return RedirectResponse(f"{frontend}/login?token={token}&email={urlencode({'email': email})[6:]}&role=user")

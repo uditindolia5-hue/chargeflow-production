@@ -11,8 +11,6 @@ services:
         value: production
       - key: CHARGEFLOW_PYTHON_PORT
         value: "8001"
-      - key: CHARGEFLOW_DATABASE_URL
-        sync: false
       - key: CHARGEFLOW_SESSION_SECRET
         generateValue: true
       - key: FRONTEND_URL

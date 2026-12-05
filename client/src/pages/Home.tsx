@@ -71,6 +71,14 @@ const LOCATION_PRESETS: LocationContext[] = [
   { label: "Mumbai", city: "Mumbai", lat: 19.076, lon: 72.8777 },
 ];
 
+function nearestPreset(lat: number, lon: number): LocationContext {
+  return LOCATION_PRESETS.reduce((closest, preset) => {
+    const currentDistance = Math.hypot(lat - preset.lat, lon - preset.lon);
+    const closestDistance = Math.hypot(lat - closest.lat, lon - closest.lon);
+    return currentDistance < closestDistance ? preset : closest;
+  }, LOCATION_PRESETS[0]);
+}
+
 type TraceItem = {
   tool: string;
   detail: string;
@@ -191,6 +199,7 @@ export default function Home() {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profilePhone, setProfilePhone] = useState("");
   const [locationOpen, setLocationOpen] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState<"locating" | "active" | "denied" | "unavailable">("locating");
   const [mapZoom, setMapZoom] = useState(1);
   const [lastRefresh, setLastRefresh] = useState(() => new Date());
   const [networkSummary, setNetworkSummary] = useState<NetworkSummary | null>(null);
@@ -204,6 +213,7 @@ export default function Home() {
 
   const selectedStation = useMemo(() => networkStations.find((station) => station.id === selectedId) ?? networkStations[0], [networkStations, selectedId]);
   const totalStop = Number.parseInt(selectedStation.drive) + selectedStation.wait;
+  const driverMapPosition = useMemo(() => ({ left: "50%", top: "50%" }), [locationContext.lat, locationContext.lon]);
   const sortedStations = useMemo(() => [...networkStations]
     .filter((station) => station.name.toLowerCase().includes(stationQuery.toLowerCase()) || station.area.toLowerCase().includes(stationQuery.toLowerCase()))
     .filter((station) => plugFilter === "all" || station.type.includes(plugFilter))
@@ -237,6 +247,19 @@ export default function Home() {
   useEffect(() => { localStorage.setItem("chargeflow-favorites", JSON.stringify(favoriteIds)); }, [favoriteIds]);
   useEffect(() => { localStorage.setItem("chargeflow-recent-searches", JSON.stringify(recentSearches)); }, [recentSearches]);
   useEffect(() => { localStorage.setItem("chargeflow-route-history", JSON.stringify(routeHistory)); }, [routeHistory]);
+  useEffect(() => {
+    if (!navigator.geolocation) { setGpsStatus("unavailable"); return; }
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        const preset = nearestPreset(coords.latitude, coords.longitude);
+        setLocationContext({ label: `GPS · ${preset.city}`, city: preset.city, lat: coords.latitude, lon: coords.longitude });
+        setGpsStatus("active");
+        showNotice(`Using your GPS location near ${preset.city}. Nearby stations updated.`);
+      },
+      () => setGpsStatus("denied"),
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 },
+    );
+  }, []);
   useEffect(() => {
     const session = getSession();
     if (!session) return;
@@ -428,7 +451,7 @@ export default function Home() {
           </div>
           <div className="sidebar-section">
             <div className="section-label">Current context</div>
-            <button className="context-row" onClick={() => showNotice("Location context is currently Connaught Place, New Delhi.")}><div className="context-icon mint"><LocateFixed size={16} /></div><div><strong>Connaught Place</strong><span>New Delhi, India</span></div><ChevronRight size={15} className="context-chevron" /></button>
+            <button className="context-row" onClick={() => showNotice(gpsStatus === "active" ? `GPS coordinates: ${locationContext.lat.toFixed(5)}, ${locationContext.lon.toFixed(5)}` : "Allow location access to find nearby stations.")}><div className="context-icon mint"><LocateFixed size={16} /></div><div><strong>{gpsStatus === "active" ? "Your GPS location" : locationContext.label}</strong><span>{locationContext.city}, India</span></div><ChevronRight size={15} className="context-chevron" /></button>
             <button className="context-row" onClick={() => showNotice("Arrival window set to 10 minutes with flexible arrival.")}><div className="context-icon blue"><Clock3 size={16} /></div><div><strong>Leaving in 10 min</strong><span>Arrival window is flexible</span></div><ChevronRight size={15} className="context-chevron" /></button>
             <button className="context-row" onClick={() => showNotice("CCS is the active preferred connector.")}><div className="context-icon amber"><PlugZap size={16} /></div><div><strong>CCS preferred</strong><span>Open to NACS with adapter</span></div><ChevronRight size={15} className="context-chevron" /></button>
           </div>
@@ -444,7 +467,7 @@ export default function Home() {
         <main className="main-content">
           <div className="main-heading">
             <div><div className="eyebrow">India network <span className="heading-separator">/</span> New Delhi context</div><h1>Find your clearest charge <span className="wave">✦</span></h1><p>Real stations from your India dataset, ranked for this trip.</p></div>
-            <div className="location-picker"><button className="location-button" onClick={() => setLocationOpen((open) => !open)}><Crosshair size={16} /> {locationContext.label} <ChevronDown size={15} /></button>{locationOpen && <div className="location-menu">{LOCATION_PRESETS.map((preset) => <button key={preset.label} onClick={() => { setLocationContext(preset); setLocationOpen(false); showNotice(`Location changed to ${preset.label}.`); }}>{preset.label}<span>{preset.city}</span></button>)}</div>}</div>
+            <div className="location-picker"><button className="location-button" onClick={() => setLocationOpen((open) => !open)}><Crosshair size={16} /> {locationContext.label} <ChevronDown size={15} /></button>{locationOpen && <div className="location-menu"><button onClick={() => { navigator.geolocation?.getCurrentPosition(({ coords }) => { const preset = nearestPreset(coords.latitude, coords.longitude); setLocationContext({ label: `GPS · ${preset.city}`, city: preset.city, lat: coords.latitude, lon: coords.longitude }); setGpsStatus("active"); setLocationOpen(false); showNotice("GPS location refreshed."); }, () => { setGpsStatus("denied"); showNotice("Location permission was denied."); }); }}>Use my GPS location<span>{gpsStatus === "active" ? `${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}` : "Allow browser location access"}</span></button>{LOCATION_PRESETS.map((preset) => <button key={preset.label} onClick={() => { setLocationContext(preset); setLocationOpen(false); showNotice(`Location changed to ${preset.label}.`); }}>{preset.label}<span>{preset.city}</span></button>)}</div>}</div>
           </div>
           <div className="metrics-row">
             {summaryLoading && !networkSummary ? <><MetricSkeleton /><MetricSkeleton /><MetricSkeleton /></> : <>
@@ -461,12 +484,12 @@ export default function Home() {
               <div className="map-grid grid-a" /><div className="map-grid grid-b" />
               <div className="map-road road-1" /><div className="map-road road-2" /><div className="map-road road-3" /><div className="map-road road-4" /><div className="map-road road-5" />
               <div className="map-label label-one">DELHI NCR</div><div className="map-label label-two">CONNAUGHT PLACE</div><div className="map-label label-three">GURUGRAM</div><div className="map-label label-four">JAIPUR–DELHI NH 8</div>
-              <div className="driver-location"><span className="driver-ring" /><span className="driver-pin"><Navigation size={13} fill="currentColor" /></span><span className="driver-location-label">You are here</span></div>
+              <div className="driver-location" style={driverMapPosition}><span className="driver-ring" /><span className="driver-pin"><Navigation size={13} fill="currentColor" /></span><span className="driver-location-label">{gpsStatus === "active" ? "Your GPS location" : "Current location"}</span></div>
               {networkStations.map((station) => <StationMarker key={station.id} station={{ ...station, selected: station.id === selectedId }} onSelect={selectStation} />)}
               <div className="map-legend"><span><i className="legend-dot mint-dot" /> Low wait</span><span><i className="legend-dot amber-dot" /> Moderate</span><span><i className="legend-dot coral-dot" /> Busy</span></div>
               </div><div className="map-zoom"><button onClick={() => setMapZoom((zoom) => Math.min(1.35, zoom + .15))} aria-label="Zoom in">+</button><button onClick={() => setMapZoom((zoom) => Math.max(.85, zoom - .15))} aria-label="Zoom out">−</button></div>
             </div>
-            <div className="map-footer"><span><span className="refresh-dot" /> Updated {lastRefresh.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span><span>Auto-refreshes every minute</span><button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button><button onClick={() => document.getElementById("station-comparison")?.scrollIntoView({ behavior: "smooth" })}>View all 12 stations <ArrowUpRight size={14} /></button></div>
+            <div className="map-footer"><span><span className="refresh-dot" /> {gpsStatus === "active" ? `${locationContext.lat.toFixed(5)}, ${locationContext.lon.toFixed(5)}` : gpsStatus === "locating" ? "Locating you…" : "GPS unavailable"}</span><span>Nearby stations use your coordinates</span><button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button><button onClick={() => document.getElementById("station-comparison")?.scrollIntoView({ behavior: "smooth" })}>View all 12 stations <ArrowUpRight size={14} /></button></div>
           </section>
 
           <section className="stations-section" id="station-comparison">
