@@ -427,6 +427,19 @@ def create_session(email: str, role: str, name: str = "") -> str:
     SESSIONS[token] = {"email": email, "role": role, "name": name}
     return token
 
+def create_google_state() -> str:
+    nonce = secrets.token_urlsafe(24)
+    signature = hmac.new(SESSION_SECRET, nonce.encode(), hashlib.sha256).hexdigest()
+    return f"{nonce}.{signature}"
+
+def valid_google_state(state: str) -> bool:
+    try:
+        nonce, signature = state.split(".", 1)
+        expected = hmac.new(SESSION_SECRET, nonce.encode(), hashlib.sha256).hexdigest()
+        return bool(nonce) and hmac.compare_digest(signature, expected)
+    except ValueError:
+        return False
+
 def current_session(authorization: str | None) -> dict[str, str]:
     token = (authorization or "").removeprefix("Bearer ").strip()
     if not token or token in REVOKED_SESSIONS:
@@ -616,8 +629,7 @@ def google_start():
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
     if not client_id or not client_secret:
         raise HTTPException(status_code=503, detail="Google sign-in is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.")
-    state = secrets.token_urlsafe(24)
-    GOOGLE_STATES.add(state)
+    state = create_google_state()
     params = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code", "scope": "openid email profile", "state": state, "access_type": "online", "prompt": "select_account"}
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}")
 
@@ -626,9 +638,10 @@ def google_callback(request: Request, code: str, state: str):
     client_id = os.getenv("GOOGLE_CLIENT_ID")
     client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
-    if not client_id or not client_secret or state not in GOOGLE_STATES:
-        raise HTTPException(status_code=400, detail="Invalid or incomplete Google OAuth configuration")
-    GOOGLE_STATES.discard(state)
+    if not client_id or not client_secret:
+        raise HTTPException(status_code=503, detail="Google sign-in is not configured on the server")
+    if not valid_google_state(state):
+        raise HTTPException(status_code=400, detail="Google sign-in expired. Start the sign-in again.")
     token_payload = urlencode({"code": code, "client_id": client_id, "client_secret": client_secret, "redirect_uri": redirect_uri, "grant_type": "authorization_code"}).encode()
     token_request = UrlRequest("https://oauth2.googleapis.com/token", data=token_payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
