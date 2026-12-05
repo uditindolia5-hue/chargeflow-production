@@ -48,6 +48,7 @@ type Station = {
   area: string;
   distance: string;
   distanceKm?: number;
+  roadDistanceKm?: number;
   drive: string;
   reachingTime?: string;
   reachingMinutes?: number;
@@ -59,6 +60,9 @@ type Station = {
   operator?: string;
   status?: string;
   operational?: boolean;
+  reachableSafely?: boolean;
+  reachStatus?: "safe" | "out_of_range";
+  reachColor?: "green" | "red";
   tone: "mint" | "amber" | "coral";
   x: number;
   y: number;
@@ -73,6 +77,10 @@ type Station = {
 type LocationContext = { label: string; city: string; lat: number; lon: number };
 type NetworkSummary = {
   station_count: number;
+  safe_reachable_count?: number;
+  out_of_range_count?: number;
+  estimated_range_km?: number;
+  safe_range_km?: number;
   open_connectors: number;
   total_connectors: number;
   average_wait: number;
@@ -112,8 +120,13 @@ type TraceItem = {
 type ApiTrace = { tool_name: string; args: Record<string, unknown>; result: string };
 
 type PythonRecommendation = {
-  recommendation: { id?: string; name: string; drive_minutes: number; wait: number; distance?: string; reaching_time?: string } | null;
+  recommendation: { id?: string; name: string; drive_minutes: number; wait: number; distance?: string; reaching_time?: string; reachable_safely?: boolean } | null;
   alternative: { name: string; price?: string; distance?: string } | null;
+  estimated_range_km?: number;
+  safe_range_km?: number;
+  safe_reachable_count?: number;
+  out_of_range_count?: number;
+  all_out_of_range?: boolean;
   reason: string;
 };
 
@@ -122,9 +135,9 @@ const SUPPORT_PHONE = import.meta.env.VITE_CHARGEFLOW_SUPPORT_PHONE ?? "+91 1800
 const SUPPORT_EMAIL = import.meta.env.VITE_CHARGEFLOW_SUPPORT_EMAIL ?? "uditindolia5@gmail.com";
 
 const fallbackStations: Station[] = [
-  { id: "STN-001", name: "KSEB Ernakulam Hub", area: "Kochi · Kerala", distance: "1.4 km", distanceKm: 1.4, drive: "4 min", reachingTime: "4 min", reachingMinutes: 4, wait: 4, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "4 / 6 free", type: "CCS · DC Fast", operator: "KSEB", status: "Operational", operational: true, tone: "mint", x: 68, y: 34, stationLat: 9.939, stationLon: 76.271, selected: true },
-  { id: "STN-002", name: "Zeon Marine Drive", area: "Kochi · Kerala", distance: "2.3 km", distanceKm: 2.3, drive: "6 min", reachingTime: "6 min", reachingMinutes: 6, wait: 7, price: "₹14/kWh", chargingRate: "Up to 60 kW", plugs: "3 / 6 free", type: "CCS · DC Fast", operator: "Zeon Charging", status: "Operational", operational: true, tone: "amber", x: 42, y: 56, stationLat: 9.972, stationLon: 76.276 },
-  { id: "STN-003", name: "Tata Power Edappally", area: "Kochi · Kerala", distance: "5.2 km", distanceKm: 5.2, drive: "12 min", reachingTime: "12 min", reachingMinutes: 12, wait: 11, price: "₹13/kWh", chargingRate: "Up to 60 kW", plugs: "2 / 6 free", type: "CCS · DC Fast", operator: "Tata Power", status: "Operational", operational: true, tone: "amber", x: 77, y: 66, stationLat: 10.025, stationLon: 76.308 },
+  { id: "STN-001", name: "KSEB Ernakulam Hub", area: "Kochi · Kerala", distance: "1.4 km", distanceKm: 1.4, roadDistanceKm: 1.8, drive: "4 min", reachingTime: "4 min", reachingMinutes: 4, wait: 4, price: "₹12/kWh", chargingRate: "Up to 60 kW", plugs: "4 / 6 free", type: "CCS · DC Fast", operator: "KSEB", status: "Operational", operational: true, reachableSafely: true, reachStatus: "safe", reachColor: "green", tone: "mint", x: 68, y: 34, stationLat: 9.939, stationLon: 76.271, selected: true },
+  { id: "STN-002", name: "Zeon Marine Drive", area: "Kochi · Kerala", distance: "2.3 km", distanceKm: 2.3, roadDistanceKm: 2.9, drive: "6 min", reachingTime: "6 min", reachingMinutes: 6, wait: 7, price: "₹14/kWh", chargingRate: "Up to 60 kW", plugs: "3 / 6 free", type: "CCS · DC Fast", operator: "Zeon Charging", status: "Operational", operational: true, reachableSafely: true, reachStatus: "safe", reachColor: "green", tone: "mint", x: 42, y: 56, stationLat: 9.972, stationLon: 76.276 },
+  { id: "STN-003", name: "Tata Power Edappally", area: "Kochi · Kerala", distance: "5.2 km", distanceKm: 5.2, roadDistanceKm: 6.5, drive: "12 min", reachingTime: "12 min", reachingMinutes: 12, wait: 11, price: "₹13/kWh", chargingRate: "Up to 60 kW", plugs: "2 / 6 free", type: "CCS · DC Fast", operator: "Tata Power", status: "Operational", operational: true, reachableSafely: true, reachStatus: "safe", reachColor: "green", tone: "mint", x: 77, y: 66, stationLat: 10.025, stationLon: 76.308 },
 ];
 
 const initialTrace: TraceItem[] = [
@@ -174,6 +187,12 @@ export default function Home() {
   const [battery, setBattery] = useState(() => Number(localStorage.getItem("chargeflow-battery") ?? 18));
   const [vehicleName, setVehicleName] = useState(() => localStorage.getItem("chargeflow-vehicle") ?? "Polestar 2 Long Range");
   const [vehicleRangeKm, setVehicleRangeKm] = useState(() => Number(localStorage.getItem("chargeflow-range-km") ?? 0));
+  const [customRangeKm, setCustomRangeKm] = useState<number | null>(() => {
+    const saved = localStorage.getItem("chargeflow-custom-range-km");
+    if (!saved) return null;
+    const parsed = Number(saved);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  });
   const [profileName, setProfileName] = useState("ChargeFlow driver");
   const [preferredPlug, setPreferredPlug] = useState(() => localStorage.getItem("chargeflow-plug") ?? "CCS");
   const [locationContext, setLocationContext] = useState<LocationContext>(() => {
@@ -227,9 +246,17 @@ export default function Home() {
     { from: "agent", text: "All nearby stations are ranked live from your coordinates with driving reaching time, predicted wait, and open connectors.", time: "09:42" },
   ]);
 
+  const autoRangeKm = vehicleRangeKm > 0
+    ? Math.max(2, Math.round((vehicleRangeKm * battery) / 100))
+    : Math.max(2, Math.round(battery * 4.1));
+  const effectiveRangeKm = customRangeKm ?? autoRangeKm;
+  const safeReachKm = Math.round(effectiveRangeKm * 0.85 * 10) / 10;
+
   const selectedStation = useMemo(() => networkStations.find((station) => station.id === selectedId) ?? networkStations[0], [networkStations, selectedId]);
   const selectedReachMinutes = selectedStation.reachingMinutes ?? (Number.parseInt(selectedStation.drive, 10) || 0);
   const totalStop = selectedReachMinutes + Math.round(selectedStation.wait);
+  const safeStationCount = networkSummary?.safe_reachable_count ?? networkStations.filter((s) => s.reachableSafely !== false).length;
+  const unsafeStationCount = networkSummary?.out_of_range_count ?? networkStations.filter((s) => s.reachableSafely === false).length;
 
   const sortedStations = useMemo(() => [...networkStations]
     .filter((station) =>
@@ -303,6 +330,10 @@ export default function Home() {
   useEffect(() => { localStorage.setItem("chargeflow-battery", String(battery)); }, [battery]);
   useEffect(() => { localStorage.setItem("chargeflow-vehicle", vehicleName); }, [vehicleName]);
   useEffect(() => { localStorage.setItem("chargeflow-range-km", String(vehicleRangeKm)); }, [vehicleRangeKm]);
+  useEffect(() => {
+    if (customRangeKm !== null) localStorage.setItem("chargeflow-custom-range-km", String(customRangeKm));
+    else localStorage.removeItem("chargeflow-custom-range-km");
+  }, [customRangeKm]);
   useEffect(() => { localStorage.setItem("chargeflow-plug", preferredPlug); }, [preferredPlug]);
   useEffect(() => { localStorage.setItem("chargeflow-location", JSON.stringify(locationContext)); }, [locationContext]);
   useEffect(() => { localStorage.setItem("chargeflow-favorites", JSON.stringify(favoriteIds)); }, [favoriteIds]);
@@ -385,6 +416,7 @@ export default function Home() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             battery_percent: battery,
+            max_range_km: effectiveRangeKm,
             preferred_plug: preferredPlug,
             driver_lat: locationContext.lat,
             driver_lon: locationContext.lon,
@@ -395,20 +427,32 @@ export default function Home() {
           const data = (await response.json()) as PythonRecommendation & { trace?: ApiTrace[] };
           setPythonRecommendation(data);
           if (data.recommendation?.id) setSelectedId(data.recommendation.id);
-          if (data.trace) setTrace(data.trace.map((item) => ({ tool: item.tool_name, detail: JSON.stringify(item.args), result: item.result, status: "complete" })));
+          if (data.trace) {
+            setTrace(
+              data.trace.map((item) => ({
+                tool: item.tool_name,
+                detail: JSON.stringify(item.args),
+                result: item.result,
+                status: item.result.toLowerCase().includes("warning") ? "warning" : "complete",
+              }))
+            );
+          }
         }
       } catch {
         setPythonStatus("offline");
       }
     };
     void loadPythonRecommendation();
-  }, [battery, preferredPlug, locationContext]);
+  }, [battery, effectiveRangeKm, preferredPlug, locationContext]);
 
   useEffect(() => {
     const loadStations = async () => {
       try {
         const params = new URLSearchParams({
-          limit: "24",
+          limit: "36",
+          spread: "1",
+          battery: String(battery),
+          max_range_km: String(effectiveRangeKm),
           lat: String(locationContext.lat),
           lon: String(locationContext.lon),
           city: locationContext.city,
@@ -416,10 +460,11 @@ export default function Home() {
         const response = await fetch(`${PYTHON_API_BASE}/stations?${params.toString()}`);
         if (!response.ok) return;
         const rows = (await response.json()) as Array<Record<string, unknown>>;
-        const mapped: Station[] = rows.slice(0, 24).map((row, index) => {
+        const mapped: Station[] = rows.slice(0, 36).map((row, index) => {
           const wait = Number(row.wait ?? 0);
           const driveMin = Number(row.drive_minutes ?? 0);
-          const tone: "mint" | "amber" | "coral" = wait <= 5 ? "mint" : wait <= 12 ? "amber" : "coral";
+          const reachableSafely = row.reachable_safely !== false;
+          const tone: "mint" | "amber" | "coral" = reachableSafely ? "mint" : "coral";
           const cityText = String(row.city ?? "India");
           const stateText = String(row.state ?? "");
           const areaText = stateText && stateText !== cityText ? `${cityText} · ${stateText}` : cityText;
@@ -429,6 +474,7 @@ export default function Home() {
             area: areaText,
             distance: String(row.distance ?? "—"),
             distanceKm: Number(row.distance_km ?? 0),
+            roadDistanceKm: Number(row.road_distance_km ?? 0),
             drive: `${driveMin} min`,
             reachingTime: String(row.reaching_time ?? `${driveMin} min`),
             reachingMinutes: driveMin,
@@ -440,6 +486,9 @@ export default function Home() {
             operator: String(row.operator ?? "ChargeFlow Partner"),
             status: String(row.status ?? "Operational"),
             operational: row.operational !== false,
+            reachableSafely,
+            reachStatus: reachableSafely ? "safe" : "out_of_range",
+            reachColor: reachableSafely ? "green" : "red",
             address: String(row.address ?? areaText),
             connectors: String(row.plugs ?? "—"),
             occupancy: row.current_occupancy !== undefined ? `${String(row.current_occupancy)} occupied` : "Live occupancy ready",
@@ -464,6 +513,8 @@ export default function Home() {
     const loadSummary = async () => {
       try {
         const params = new URLSearchParams({
+          battery: String(battery),
+          max_range_km: String(effectiveRangeKm),
           lat: String(locationContext.lat),
           lon: String(locationContext.lon),
           city: locationContext.city,
@@ -478,7 +529,7 @@ export default function Home() {
     };
     void loadStations();
     void loadSummary();
-  }, [locationContext, refreshToken]);
+  }, [locationContext, battery, effectiveRangeKm, refreshToken]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setRefreshToken((token) => token + 1), 60_000);
@@ -547,7 +598,7 @@ export default function Home() {
       const response = await fetch(`${PYTHON_API_BASE}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed, battery_percent: battery, preferred_plug: preferredPlug, city: locationContext.city, driver_lat: locationContext.lat, driver_lon: locationContext.lon }),
+        body: JSON.stringify({ message: trimmed, battery_percent: battery, max_range_km: effectiveRangeKm, preferred_plug: preferredPlug, city: locationContext.city, driver_lat: locationContext.lat, driver_lon: locationContext.lon }),
       });
       const data = (await response.json()) as { answer?: string; trace?: ApiTrace[] };
       if (data.trace) setTrace(data.trace.map((item) => ({ tool: item.tool_name, detail: JSON.stringify(item.args), result: item.result, status: "complete" })));
@@ -569,8 +620,10 @@ export default function Home() {
         label: station.reachingTime ?? station.drive,
         reachingTime: station.reachingTime ?? station.drive,
         distance: station.distance,
+        roadDistanceKm: station.roadDistanceKm,
         waitMinutes: station.wait,
         operator: station.operator,
+        reachableSafely: station.reachableSafely !== false,
         tone: station.tone,
         selected: station.id === selectedId,
       })),
@@ -654,7 +707,7 @@ export default function Home() {
             <div className="vehicle-meta">{preferredPlug} compatible <span>·</span> 78 kWh battery</div>
             <div className="battery-readout"><span>Current charge</span><strong>{battery}%</strong></div>
             <div className="battery-track"><div style={{ width: `${battery}%` }} /></div>
-            <div className="battery-foot"><span>Est. range</span><span className="range-value">{vehicleRangeKm || Math.round(battery * 4.1)} km</span></div>
+            <div className="battery-foot"><span>Est. {effectiveRangeKm} km</span><span className="range-value">Safe ≤ {safeReachKm} km</span></div>
           </div>
           <div className="sidebar-section">
             <div className="section-label">Current context</div>
@@ -666,9 +719,9 @@ export default function Home() {
               </div>
               <ChevronRight size={15} className="context-chevron" />
             </button>
-            <button className="context-row" onClick={() => showNotice(`Fastest nearby station reaching time: ${networkStations[0]?.reachingTime ?? networkStations[0]?.drive ?? "—"}`)}>
+            <button className="context-row" onClick={() => showNotice(`Route reaching time: ${selectedStation.reachingTime ?? selectedStation.drive} · Wait: ${Math.round(selectedStation.wait)} min`)}>
               <div className="context-icon blue"><Clock3 size={16} /></div>
-              <div><strong>Fastest reach: {networkStations[0]?.reachingTime ?? networkStations[0]?.drive ?? "—"}</strong><span>{networkStations[0]?.distance ?? "—"} to nearest hub</span></div>
+              <div><strong>Reach: {selectedStation.reachingTime ?? selectedStation.drive} · {Math.round(selectedStation.wait)}m wait</strong><span>{selectedStation.distance ?? "—"} to selected hub</span></div>
               <ChevronRight size={15} className="context-chevron" />
             </button>
             <button className="context-row" onClick={() => showNotice(`${preferredPlug} is the active preferred connector.`)}>
@@ -678,10 +731,46 @@ export default function Home() {
             </button>
           </div>
           <div className="sidebar-section range-section">
-            <div className="section-label">Battery level <span className="sim-badge">LOCAL</span></div>
-            <div className="slider-labels"><span>10%</span><span>Current {battery}%</span><span>90%</span></div>
-            <input className="battery-slider" type="range" min="10" max="90" value={battery} onChange={(event) => setBattery(Number(event.target.value))} />
-            <p>Adjust charge to test reachability and recommendation logic.</p>
+            <div className="section-label">Battery level &amp; range <span className="sim-badge">LIVE</span></div>
+            <div className="slider-labels"><span>1%</span><span>Current {battery}%</span><span>100%</span></div>
+            <input
+              className="battery-slider"
+              aria-label="Battery percentage"
+              type="range"
+              min="1"
+              max="100"
+              value={battery}
+              onChange={(event) => {
+                setBattery(Number(event.target.value));
+                setCustomRangeKm(null);
+              }}
+            />
+            <div className="range-input-row">
+              <label htmlFor="battery-range-km-input">Battery range (km)</label>
+              <div className="range-input-wrap">
+                <input
+                  id="battery-range-km-input"
+                  type="number"
+                  min="1"
+                  max="800"
+                  value={effectiveRangeKm}
+                  onChange={(event) => {
+                    const nextVal = Number(event.target.value);
+                    if (Number.isFinite(nextVal) && nextVal >= 1) {
+                      setCustomRangeKm(Math.min(800, Math.round(nextVal)));
+                    } else if (event.target.value === "") {
+                      setCustomRangeKm(null);
+                    }
+                  }}
+                />
+                {customRangeKm !== null && (
+                  <button type="button" className="range-sync-btn" onClick={() => setCustomRangeKm(null)}>
+                    Sync
+                  </button>
+                )}
+              </div>
+            </div>
+            <p>Green pins are safely reachable within <strong>{safeReachKm} km</strong> (15% safety reserve); red pins exceed safe range.</p>
           </div>
           <div className="sidebar-bottom"><div className="system-note"><ShieldCheck size={15} /><span>All recommendations pass reachability checks.</span></div><div className="sidebar-version">CHARGEFLOW / INTELLIGENCE LAYER</div></div>
         </aside>
@@ -726,16 +815,16 @@ export default function Home() {
 
           <div className="metrics-row">
             {summaryLoading && !networkSummary ? <><MetricSkeleton /><MetricSkeleton /><MetricSkeleton /></> : <>
-              <Metric label="Nearby stations" value={String(networkSummary?.station_count ?? networkStations.length)} sub={`${networkSummary?.low_wait_count ?? 0} with low wait`} />
-              <Metric label="Fastest reach / wait" value={`${networkSummary?.nearest_reaching_time ?? selectedStation.reachingTime ?? selectedStation.drive}`} accent="#1e9b77" sub={`Avg. wait ${networkSummary?.average_wait ?? "—"} min · ₹${networkSummary?.average_price ?? "—"}/kWh`} />
-              <Metric label="Open connectors" value={`${networkSummary?.open_connectors ?? "—"} / ${networkSummary?.total_connectors ?? "—"}`} sub="Across nearby hubs" />
+              <Metric label="Safe to reach" value={`${safeStationCount} stations`} accent="#16a34a" sub={`${unsafeStationCount} red (beyond ${safeReachKm} km safe limit)`} />
+              <Metric label="Route reach / wait" value={`${selectedStation.reachingTime ?? selectedStation.drive} · ${Math.round(selectedStation.wait)}m`} accent="#1e9b77" sub={`Total stop ${totalStop} min · Avg wait ${networkSummary?.average_wait ?? "—"} min`} />
+              <Metric label="Open connectors" value={`${networkSummary?.open_connectors ?? "—"} / ${networkSummary?.total_connectors ?? "—"}`} sub={`Safe range ≤ ${safeReachKm} km`} />
             </>}
           </div>
 
           <section className="map-card">
             <div className="card-header map-header">
               <div>
-                <div className="eyebrow">Live GPS &amp; station map</div>
+                <div className="eyebrow">Live GPS &amp; battery reach map</div>
                 <h2>Nearby charging network</h2>
               </div>
               <div className="map-actions">
@@ -756,6 +845,8 @@ export default function Home() {
                 initialCenter={{ lat: locationContext.lat, lng: locationContext.lon }}
                 initialZoom={12}
                 userLocation={{ lat: locationContext.lat, lng: locationContext.lon }}
+                safeRangeKm={safeReachKm}
+                estimatedRangeKm={effectiveRangeKm}
                 markers={mapMarkers}
                 selectedStationId={selectedId}
                 recenterSignal={recenterSignal}
@@ -765,9 +856,14 @@ export default function Home() {
                 }}
               />
             </div>
+            <div className="map-reach-legend">
+              <span><i className="reach-dot green" /> Green: Safe to reach (≤ {safeReachKm} km road)</span>
+              <span><i className="reach-dot red" /> Red: Cannot reach safely (&gt; {safeReachKm} km road)</span>
+              <span className="map-reach-counts">{safeStationCount} safe · {unsafeStationCount} out of range</span>
+            </div>
             <div className="map-footer">
               <span><span className="refresh-dot" /> {gpsStatus === "active" ? `Live GPS: ${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}` : `${locationContext.label}: ${locationContext.lat.toFixed(4)}, ${locationContext.lon.toFixed(4)}`}</span>
-              <span>Live reaching times from coordinates</span>
+              <span>Route reach + wait computed live</span>
               <button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button>
               <button onClick={() => setNearbyModalOpen(true)}>Open nearby model <ArrowUpRight size={14} /></button>
             </div>
@@ -798,19 +894,23 @@ export default function Home() {
                 <button onClick={() => setTableSort("price")}>Rate / price {sortMode === "price" ? (sortDirection === "asc" ? "↑" : "↓") : "↕"}</button>
                 <span />
               </div>
-              {stationsLoading ? <>{Array.from({ length: 4 }, (_, index) => <StationRowSkeleton key={index} />)}</> : sortedStations.length > 0 ? sortedStations.map((station, index) => (
-                <button key={station.id} className={`station-row ${station.id === selectedId ? "active" : ""}`} onClick={() => selectStation(station)}>
-                  <span className="station-name-cell">
-                    <span className={`mini-station-icon ${station.tone}`}><PlugZap size={14} /></span>
-                    <span><strong>{station.name}</strong><small>{station.area} <b>{station.type}</b></small></span>
-                    {index === 0 && <span className="best-pill">BEST</span>}
-                  </span>
-                  <span><strong>{station.reachingTime ?? station.drive}</strong><small>{station.distance} away</small></span>
-                  <span><strong className={`wait-text ${station.tone}`}>{Math.round(station.wait)} min</strong><small>predicted wait</small></span>
-                  <span>{station.chargingRate}<small>{station.price} energy</small></span>
-                  <span><ChevronRight size={16} /></span>
-                </button>
-              )) : <div className="station-empty">No stations match these filters.</div>}
+              {stationsLoading ? <>{Array.from({ length: 4 }, (_, index) => <StationRowSkeleton key={index} />)}</> : sortedStations.length > 0 ? sortedStations.map((station, index) => {
+                const isSafe = station.reachableSafely !== false;
+                return (
+                  <button key={station.id} className={`station-row ${station.id === selectedId ? "active" : ""} ${isSafe ? "is-safe" : "is-unsafe"}`} onClick={() => selectStation(station)}>
+                    <span className="station-name-cell">
+                      <span className={`mini-station-icon ${isSafe ? "mint" : "coral"}`}><PlugZap size={14} /></span>
+                      <span><strong>{station.name}</strong><small>{station.area} <b>{station.type}</b></small></span>
+                      <span className={`reach-pill ${isSafe ? "safe" : "unsafe"}`}>{isSafe ? "SAFE" : "OUT OF RANGE"}</span>
+                      {index === 0 && isSafe && <span className="best-pill">BEST</span>}
+                    </span>
+                    <span><strong>{station.reachingTime ?? station.drive}</strong><small>{station.distance} · route reach</small></span>
+                    <span><strong className={`wait-text ${isSafe ? "mint" : "coral"}`}>{Math.round(station.wait)} min</strong><small>wait time</small></span>
+                    <span>{station.chargingRate}<small>{station.price} energy</small></span>
+                    <span><ChevronRight size={16} /></span>
+                  </button>
+                );
+              }) : <div className="station-empty">No stations match these filters.</div>}
             </div>
             {historyOpen && (
               <div className="trip-history">
@@ -838,18 +938,26 @@ export default function Home() {
                 </div>
               </div>
               <div className="drawer-area"><MapPin size={14} /> {selectedStation.address ?? selectedStation.area}</div>
+              <div className={`drawer-reach-banner ${selectedStation.reachableSafely === false ? "unsafe" : "safe"}`}>
+                <ShieldCheck size={15} />
+                <span>
+                  {selectedStation.reachableSafely === false
+                    ? `Cannot reach safely — needs ${(selectedStation.roadDistanceKm ?? selectedStation.distanceKm ?? 0).toFixed(1)} km road vs ${safeReachKm} km safe limit`
+                    : `Safe to reach — within your ${safeReachKm} km battery reserve`}
+                </span>
+              </div>
               <div className="drawer-status">
-                <span className={`mini-station-icon ${selectedStation.tone}`}><PlugZap size={15} /></span>
+                <span className={`mini-station-icon ${selectedStation.reachableSafely === false ? "coral" : "mint"}`}><PlugZap size={15} /></span>
                 <div><strong>{selectedStation.type}</strong><span>{selectedStation.operator ?? "ChargeFlow Partner"} · {selectedStation.status ?? "Operational"}</span></div>
-                <span className={`wait-text ${selectedStation.tone}`}>{Math.round(selectedStation.wait)} min predicted wait</span>
+                <span className={`wait-text ${selectedStation.reachableSafely === false ? "coral" : "mint"}`}>{Math.round(selectedStation.wait)} min wait</span>
               </div>
               <div className="drawer-grid">
-                <div><span>Reaching time</span><strong>{selectedStation.reachingTime ?? selectedStation.drive}</strong></div>
+                <div><span>Route reaching time</span><strong>{selectedStation.reachingTime ?? selectedStation.drive}</strong></div>
+                <div><span>Wait time</span><strong>{Math.round(selectedStation.wait)} min</strong></div>
+                <div><span>Total stop</span><strong>{totalStop} min</strong></div>
                 <div><span>Distance</span><strong>{selectedStation.distance}</strong></div>
                 <div><span>Open connectors</span><strong>{selectedStation.connectors ?? selectedStation.plugs}</strong></div>
-                <div><span>Charging rate</span><strong>{selectedStation.chargingRate}</strong></div>
                 <div><span>Energy price</span><strong>{selectedStation.price}</strong></div>
-                <div><span>Total stop</span><strong>{totalStop} min</strong></div>
               </div>
               <div className="drawer-note"><ShieldCheck size={15} /> Reaching time and wait estimate are computed live from your current GPS coordinates and the India Kaggle EV dataset.</div>
               <button className="primary-action" onClick={() => recordRoute(selectedStation)}><Navigation size={16} fill="currentColor" /> Start route <ArrowUpRight size={15} /></button>
@@ -865,6 +973,9 @@ export default function Home() {
           city={locationContext.city}
           lat={locationContext.lat}
           lon={locationContext.lon}
+          batteryPercent={battery}
+          estimatedRangeKm={effectiveRangeKm}
+          safeRangeKm={safeReachKm}
           gpsStatus={gpsStatus}
           onRefreshGps={refreshGpsLocation}
           onFocusStation={(id) => {
@@ -883,17 +994,22 @@ export default function Home() {
         />
 
         <aside className="right-rail">
-          <div className="recommendation-panel">
-            <div className="recommendation-top"><div className="recommendation-label"><Sparkles size={15} /> AI recommendation <span className="local-badge">API {pythonStatus.toUpperCase()}</span></div><span className="confidence-badge">94% confident</span></div>
-            <div className="recommendation-title"><h2>{selectedStation.name}</h2><div className="selection-check"><ShieldCheck size={15} /> Reachable</div></div>
+          <div className={`recommendation-panel ${selectedStation.reachableSafely === false ? "has-warning" : ""}`}>
+            <div className="recommendation-top"><div className="recommendation-label"><Sparkles size={15} /> AI recommendation <span className="local-badge">API {pythonStatus.toUpperCase()}</span></div><span className="confidence-badge">{safeStationCount} safe · {unsafeStationCount} red</span></div>
+            <div className="recommendation-title">
+              <h2>{selectedStation.name}</h2>
+              <div className={`selection-check ${selectedStation.reachableSafely === false ? "is-unsafe" : "is-safe"}`}>
+                <ShieldCheck size={15} /> {selectedStation.reachableSafely === false ? "Out of safe range" : "Safe to reach"}
+              </div>
+            </div>
             <div className="recommendation-area"><MapPin size={14} /> {selectedStation.area} <span>·</span> {selectedStation.distance} away</div>
             <div className="recommendation-stats">
-              <div><div className="big-stat">{selectedReachMinutes}<small>min</small></div><span>reaching time</span></div>
-              <div><div className="big-stat">{Math.round(selectedStation.wait)}<small>min</small></div><span>predicted wait</span></div>
+              <div><div className="big-stat">{selectedReachMinutes}<small>min</small></div><span>route reaching time</span></div>
+              <div><div className="big-stat">{Math.round(selectedStation.wait)}<small>min</small></div><span>wait time</span></div>
               <div><div className="big-stat">{totalStop}<small>min</small></div><span>total stop</span></div>
             </div>
             <div className="recommendation-rate"><Zap size={14} /> {selectedStation.plugs} · {selectedStation.chargingRate} · {selectedStation.price}</div>
-            <div className="recommendation-reason"><div className="reason-icon"><Lightbulb size={17} /></div><p><strong>Why this one?</strong> {pythonRecommendation?.reason ?? "The shortest reaching and total stop time in your reachable set from live coordinates."}</p></div>
+            <div className="recommendation-reason"><div className="reason-icon"><Lightbulb size={17} /></div><p><strong>Why this one?</strong> {pythonRecommendation?.reason ?? "The shortest route reaching time and wait time within your safe battery range."}</p></div>
             <button className="primary-action" onClick={() => recordRoute(selectedStation)}><Navigation size={16} fill="currentColor" /> Start route to {selectedStation.name} <ArrowUpRight size={15} /></button>
             <button className="secondary-action" onClick={() => setAlertSet((current) => !current)}><TimerReset size={15} /> {alertSet ? "Arrival alert set" : "Set a 10-minute arrival alert"}</button>
           </div>

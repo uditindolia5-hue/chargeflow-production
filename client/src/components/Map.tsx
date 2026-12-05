@@ -10,8 +10,10 @@ export type MapStationMarker = {
   label?: string;
   reachingTime?: string;
   distance?: string;
+  roadDistanceKm?: number;
   waitMinutes?: number;
   operator?: string;
+  reachableSafely?: boolean;
   tone?: "mint" | "amber" | "coral";
   selected?: boolean;
 };
@@ -24,6 +26,8 @@ interface MapViewProps {
   markers?: MapStationMarker[];
   userLocation?: { lat: number; lng: number };
   selectedStationId?: string;
+  safeRangeKm?: number;
+  estimatedRangeKm?: number;
   recenterSignal?: number;
   onSelectStation?: (stationId: string) => void;
 }
@@ -44,6 +48,7 @@ export function MapView({
   markers = [],
   userLocation,
   selectedStationId,
+  safeRangeKm,
   recenterSignal = 0,
   onSelectStation,
 }: MapViewProps) {
@@ -108,11 +113,22 @@ export function MapView({
       const userPos: L.LatLngExpression = [userLocation.lat, userLocation.lng];
       boundsPoints.push(userPos);
 
+      if (safeRangeKm !== undefined && Number.isFinite(safeRangeKm) && safeRangeKm > 0) {
+        L.circle(userPos, {
+          radius: Math.min(safeRangeKm, 120) * 1000,
+          color: "#16a34a",
+          fillColor: "#22c55e",
+          fillOpacity: 0.08,
+          weight: 1.75,
+          dashArray: "6 5",
+        }).addTo(group);
+      }
+
       L.circle(userPos, {
-        radius: 650,
+        radius: 450,
         color: "#1f9c78",
         fillColor: "#1f9c78",
-        fillOpacity: 0.12,
+        fillOpacity: 0.14,
         weight: 1.5,
         dashArray: "4 4",
       }).addTo(group);
@@ -126,43 +142,50 @@ export function MapView({
 
       L.marker(userPos, { icon: userIcon, zIndexOffset: 1000 })
         .bindPopup(
-          `<div class="cf-popup"><strong>Your Live Location</strong><div>${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}</div></div>`
+          `<div class="cf-popup"><strong>Your Live Location</strong><div>${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}</div>${safeRangeKm !== undefined ? `<div>Safe reach limit: <b>${safeRangeKm.toFixed(1)} km</b></div>` : ""}</div>`
         )
         .addTo(group);
     }
 
     let selectedMarkerPos: L.LatLngExpression | null = null;
+    let selectedIsSafe = true;
 
     markers.forEach((item, index) => {
       if (!Number.isFinite(item.position.lat) || !Number.isFinite(item.position.lng)) return;
       const pos: L.LatLngExpression = [item.position.lat, item.position.lng];
-      if (index < 6) boundsPoints.push(pos);
+      if (index < 8) boundsPoints.push(pos);
 
+      const isSafe = item.reachableSafely !== false;
       const isSelected = item.id === selectedStationId || item.selected;
-      if (isSelected) selectedMarkerPos = pos;
+      if (isSelected) {
+        selectedMarkerPos = pos;
+        selectedIsSafe = isSafe;
+      }
 
-      const tone = item.tone ?? "mint";
       const badgeText = item.reachingTime ? `${item.reachingTime}` : item.label ?? `${Math.round(item.waitMinutes ?? 4)}m`;
 
       const stationIcon = L.divIcon({
         className: "cf-station-pin-wrap",
-        html: `<div class="cf-station-pin ${tone} ${isSelected ? "is-selected" : ""}"><span class="cf-station-dot">⚡</span><span class="cf-station-badge">${escapeHtml(badgeText)}</span></div>`,
-        iconSize: [96, 30],
+        html: `<div class="cf-station-pin ${isSafe ? "is-safe" : "is-unsafe"} ${isSelected ? "is-selected" : ""}"><span class="cf-station-dot">${isSafe ? "⚡" : "!"}</span><span class="cf-station-badge">${escapeHtml(badgeText)}</span></div>`,
+        iconSize: [98, 30],
         iconAnchor: [15, 15],
       });
 
       const marker = L.marker(pos, {
         icon: stationIcon,
-        zIndexOffset: isSelected ? 700 : 300,
+        zIndexOffset: isSelected ? 700 : isSafe ? 360 : 240,
       });
+
+      const roadNote = item.roadDistanceKm ? ` (road ${item.roadDistanceKm.toFixed(1)} km)` : "";
 
       marker.bindPopup(
         `<div class="cf-popup">
+          <span class="cf-popup-status ${isSafe ? "safe" : "unsafe"}">${isSafe ? "● Safe to reach" : "● Cannot reach safely"}</span>
           <strong>${escapeHtml(item.title)}</strong>
           <div class="cf-popup-meta">
-            <span>Reaching time: <b>${escapeHtml(item.reachingTime ?? "—")}</b></span>
-            <span>Distance: <b>${escapeHtml(item.distance ?? "—")}</b></span>
-            <span>Pred. wait: <b>${Math.round(item.waitMinutes ?? 0)} min</b></span>
+            <span>Route reaching time: <b>${escapeHtml(item.reachingTime ?? "—")}</b></span>
+            <span>Wait time: <b>${Math.round(item.waitMinutes ?? 0)} min</b></span>
+            <span>Distance: <b>${escapeHtml(item.distance ?? "—")}${escapeHtml(roadNote)}</b></span>
           </div>
         </div>`
       );
@@ -176,9 +199,9 @@ export function MapView({
 
     if (userLocation && selectedMarkerPos) {
       L.polyline([[userLocation.lat, userLocation.lng], selectedMarkerPos], {
-        color: "#1f9c78",
-        weight: 2.5,
-        opacity: 0.78,
+        color: selectedIsSafe ? "#16a34a" : "#dc2626",
+        weight: 2.75,
+        opacity: 0.85,
         dashArray: "6 6",
       }).addTo(group);
     }
@@ -195,7 +218,7 @@ export function MapView({
       map.setView([userLocation.lat, userLocation.lng], initialZoom);
       lastFittedOriginRef.current = originKey;
     }
-  }, [markers, userLocation, selectedStationId, initialZoom]);
+  }, [markers, userLocation, selectedStationId, safeRangeKm, initialZoom]);
 
   useEffect(() => {
     const map = mapRef.current;

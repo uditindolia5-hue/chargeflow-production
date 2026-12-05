@@ -976,6 +976,12 @@ function createChargeflowApiRouter() {
     const city = typeof req.query.city === "string" ? req.query.city : undefined;
     const preferredPlug = typeof req.query.plug === "string" ? req.query.plug : undefined;
     const operationalOnly = req.query.operational_only === "true";
+    const batteryPercent = Number.isFinite(Number(req.query.battery)) ? Number(req.query.battery) : 18;
+    const maxRangeKm =
+      req.query.max_range_km !== undefined && Number.isFinite(Number(req.query.max_range_km))
+        ? Number(req.query.max_range_km)
+        : null;
+    const includeOutOfRangeSample = req.query.spread === "1" || req.query.spread === "true";
 
     const ranked = rankNearbyStations(STATIONS, {
       driverLat,
@@ -984,6 +990,9 @@ function createChargeflowApiRouter() {
       city: Number.isFinite(lat) && Number.isFinite(lon) ? undefined : city,
       preferredPlug,
       operationalOnly,
+      batteryPercent,
+      maxRangeKm,
+      includeOutOfRangeSample,
     });
     res.json(ranked);
   });
@@ -994,20 +1003,34 @@ function createChargeflowApiRouter() {
     const driverLat = Number.isFinite(lat) ? lat : DEFAULT_DRIVER.lat;
     const driverLon = Number.isFinite(lon) ? lon : DEFAULT_DRIVER.lon;
     const city = typeof req.query.city === "string" ? req.query.city : undefined;
+    const batteryPercent = Number.isFinite(Number(req.query.battery)) ? Number(req.query.battery) : 18;
+    const maxRangeKm =
+      req.query.max_range_km !== undefined && Number.isFinite(Number(req.query.max_range_km))
+        ? Number(req.query.max_range_km)
+        : null;
 
     const nearby = rankNearbyStations(STATIONS, {
       driverLat,
       driverLon,
-      limit: 50,
+      limit: 60,
       city: Number.isFinite(lat) && Number.isFinite(lon) ? undefined : city,
       operationalOnly: true,
+      batteryPercent,
+      maxRangeKm,
+      includeOutOfRangeSample: true,
     });
-    const withinRange = nearby.filter((s) => s.distance_km <= 50);
+    const withinRange = nearby.filter((s) => s.reachable_safely);
     const sample = withinRange.length > 0 ? withinRange : nearby.slice(0, 20);
+    const estimatedRangeKm = maxRangeKm ?? Math.round(batteryPercent * 4.1);
+    const safeRangeKm = Math.round(estimatedRangeKm * 0.85 * 10) / 10;
 
     if (sample.length === 0) {
       res.json({
         station_count: 0,
+        safe_reachable_count: 0,
+        out_of_range_count: nearby.length,
+        estimated_range_km: estimatedRangeKm,
+        safe_range_km: safeRangeKm,
         open_connectors: 0,
         total_connectors: 0,
         average_wait: 0,
@@ -1025,7 +1048,11 @@ function createChargeflowApiRouter() {
     );
     const totalConnectors = sample.reduce((sum, s) => sum + s.num_plugs, 0);
     res.json({
-      station_count: sample.length,
+      station_count: nearby.length,
+      safe_reachable_count: withinRange.length,
+      out_of_range_count: nearby.filter((s) => !s.reachable_safely).length,
+      estimated_range_km: estimatedRangeKm,
+      safe_range_km: safeRangeKm,
       total_dataset_stations: STATIONS.length,
       open_connectors: openConnectors,
       total_connectors: totalConnectors,
@@ -1077,6 +1104,7 @@ function createChargeflowApiRouter() {
     const result = recommendStation(STATIONS, {
       batteryPercent: req.body?.battery_percent,
       preferredPlug: req.body?.preferred_plug,
+      maxRangeKm: req.body?.max_range_km,
       driverLat: req.body?.driver_lat,
       driverLon: req.body?.driver_lon,
       city: req.body?.city,
@@ -1091,9 +1119,12 @@ function createChargeflowApiRouter() {
       });
       return;
     }
+    const reachLabel = primary.reachable_safely
+      ? `Safe to reach within your ${result.safe_range_km} km reserve`
+      : `Outside your ${result.safe_range_km} km safe battery limit`;
     const answer = prioritizePrice
-      ? `${primary.name} (${primary.city}) is ${primary.distance} away (~${primary.reaching_time} drive) at ${primary.price} with ${Math.round(primary.wait)} min predicted wait.`
-      : `I recommend ${primary.name} in ${primary.city}: ${primary.distance} away (~${primary.reaching_time} reaching time) and ${Math.round(primary.wait)} min predicted wait.`;
+      ? `${primary.name} (${primary.city}) — ${reachLabel}. Route reaching time: ${primary.reaching_time}, predicted wait: ${Math.round(primary.wait)} min (${primary.price}).`
+      : `Recommended: ${primary.name} in ${primary.city} (${reachLabel}). Route reaching time: ${primary.reaching_time} · Wait time: ${Math.round(primary.wait)} min · Total stop: ${Math.round(primary.total_stop_minutes)} min.`;
     res.json({ answer, ...result });
   });
 

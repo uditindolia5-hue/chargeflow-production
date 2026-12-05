@@ -27,6 +27,7 @@ export type RawStation = {
 
 export type ComputedStation = RawStation & {
   distance_km: number;
+  road_distance_km: number;
   distance: string;
   drive_minutes: number;
   reaching_time_minutes: number;
@@ -35,6 +36,11 @@ export type ComputedStation = RawStation & {
   wait_minutes: number;
   total_stop_minutes: number;
   wait_prediction: string;
+  estimated_range_km: number;
+  safe_range_km: number;
+  reachable_safely: boolean;
+  reach_status: "safe" | "out_of_range";
+  reach_color: "green" | "red";
 };
 
 export const DEFAULT_DRIVER = {
@@ -80,6 +86,11 @@ export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: numb
       Math.sin(dLon / 2) ** 2;
   const km = 2 * radiusKm * Math.asin(Math.min(1, Math.sqrt(a)));
   return Math.round(km * 10) / 10;
+}
+
+export function computeSafeReachKm(estimatedRangeKm: number): number {
+  if (!Number.isFinite(estimatedRangeKm) || estimatedRangeKm <= 0) return 0;
+  return Math.round(estimatedRangeKm * 0.85 * 10) / 10;
 }
 
 export function estimateReachingMinutes(distanceKm: number): number {
@@ -336,18 +347,23 @@ export function enrichStationForDriver(
   station: RawStation,
   driverLat: number,
   driverLon: number,
-  now: Date = new Date()
+  now: Date = new Date(),
+  estimatedRangeKm = 74
 ): ComputedStation {
   const { hour, dayOfWeek } = indiaTimeParts(now);
   const distanceKm = haversineKm(driverLat, driverLon, station.lat, station.lon);
+  const roadDistanceKm = Math.round(distanceKm * 1.25 * 10) / 10;
   const reachingMinutes = estimateReachingMinutes(distanceKm);
   const wait = station.operational
     ? predictWait(station.current_occupancy, station.num_plugs, hour, dayOfWeek)
     : 45;
+  const safeRangeKm = computeSafeReachKm(estimatedRangeKm);
+  const reachableSafely = station.operational && roadDistanceKm <= safeRangeKm;
 
   return {
     ...station,
     distance_km: distanceKm,
+    road_distance_km: roadDistanceKm,
     distance: `${distanceKm.toFixed(1)} km`,
     drive_minutes: reachingMinutes,
     reaching_time_minutes: reachingMinutes,
@@ -358,6 +374,11 @@ export function enrichStationForDriver(
     wait_prediction: station.operational
       ? "Predicted from occupancy, connector count, hour and day"
       : `Station status: ${station.status}`,
+    estimated_range_km: Math.round(estimatedRangeKm * 10) / 10,
+    safe_range_km: safeRangeKm,
+    reachable_safely: reachableSafely,
+    reach_status: reachableSafely ? "safe" : "out_of_range",
+    reach_color: reachableSafely ? "green" : "red",
   };
 }
 
@@ -370,6 +391,9 @@ export function rankNearbyStations(
     city?: string;
     preferredPlug?: string;
     operationalOnly?: boolean;
+    batteryPercent?: number;
+    maxRangeKm?: number | null;
+    includeOutOfRangeSample?: boolean;
     now?: Date;
   }
 ): ComputedStation[] {
@@ -380,8 +404,16 @@ export function rankNearbyStations(
     city,
     preferredPlug,
     operationalOnly = false,
+    batteryPercent = 18,
+    maxRangeKm = null,
+    includeOutOfRangeSample = false,
     now = new Date(),
   } = options;
+
+  const estimatedRangeKm =
+    maxRangeKm != null && Number.isFinite(maxRangeKm) && maxRangeKm >= 0
+      ? Number(maxRangeKm)
+      : Math.max(0, batteryPercent) * 4.1;
 
   let pool = stations;
   if (operationalOnly) {
@@ -397,7 +429,9 @@ export function rankNearbyStations(
     if (plugMatched.length > 0) pool = plugMatched;
   }
 
-  let computed = pool.map((s) => enrichStationForDriver(s, driverLat, driverLon, now));
+  let computed = pool.map((s) =>
+    enrichStationForDriver(s, driverLat, driverLon, now, estimatedRangeKm)
+  );
 
   if (city && city.trim()) {
     const query = city.trim().toLowerCase();
@@ -419,7 +453,19 @@ export function rankNearbyStations(
     return a.total_stop_minutes - b.total_stop_minutes;
   });
 
-  return computed.slice(0, Math.max(1, Math.min(2000, limit)));
+  const maxLimit = Math.max(1, Math.min(2000, limit));
+  if (!includeOutOfRangeSample) {
+    return computed.slice(0, maxLimit);
+  }
+
+  const closestBudget = Math.max(1, Math.min(maxLimit, maxLimit - 8));
+  const closest = computed.slice(0, closestBudget);
+  const selectedIds = new Set(closest.map((s) => s.id));
+  const outOfRangeTail = computed
+    .filter((s) => !s.reachable_safely && !selectedIds.has(s.id))
+    .slice(0, Math.max(0, maxLimit - closest.length));
+
+  return [...closest, ...outOfRangeTail];
 }
 
 export function recommendStation(
@@ -440,9 +486,10 @@ export function recommendStation(
   const driverLat = Number.isFinite(params.driverLat) ? Number(params.driverLat) : DEFAULT_DRIVER.lat;
   const driverLon = Number.isFinite(params.driverLon) ? Number(params.driverLon) : DEFAULT_DRIVER.lon;
   const reachableRange =
-    params.maxRangeKm != null && Number.isFinite(params.maxRangeKm)
+    params.maxRangeKm != null && Number.isFinite(params.maxRangeKm) && params.maxRangeKm >= 0
       ? Number(params.maxRangeKm)
       : battery * 4.1;
+  const safeRangeKm = computeSafeReachKm(reachableRange);
   const now = params.now ?? new Date();
 
   const operationalPool = stations.filter((s) => s.operational);
@@ -455,14 +502,18 @@ export function recommendStation(
     compatible = basePool;
   }
 
-  let enriched = compatible.map((s) => enrichStationForDriver(s, driverLat, driverLon, now));
-  let reachable = enriched.filter((s) => s.distance_km <= reachableRange);
+  const enriched = compatible.map((s) =>
+    enrichStationForDriver(s, driverLat, driverLon, now, reachableRange)
+  );
+  const safeStations = enriched.filter((s) => s.reachable_safely);
+  const outOfRangeCount = enriched.length - safeStations.length;
+  const allOutOfRange = safeStations.length === 0;
 
-  if (reachable.length === 0) {
-    reachable = [...enriched].sort((a, b) => a.distance_km - b.distance_km).slice(0, 8);
-  }
+  const candidatePool = allOutOfRange
+    ? [...enriched].sort((a, b) => a.distance_km - b.distance_km).slice(0, 8)
+    : safeStations;
 
-  const ranked = [...reachable].sort((a, b) => {
+  const ranked = [...candidatePool].sort((a, b) => {
     if (params.prioritizePrice && a.price_per_kwh !== b.price_per_kwh) {
       return a.price_per_kwh - b.price_per_kwh;
     }
@@ -478,8 +529,15 @@ export function recommendStation(
   return {
     recommendation: primary,
     alternative,
+    estimated_range_km: Math.round(reachableRange * 10) / 10,
+    safe_range_km: safeRangeKm,
+    safe_reachable_count: safeStations.length,
+    out_of_range_count: outOfRangeCount,
+    all_out_of_range: allOutOfRange,
     reason: primary
-      ? `Selected from the Kaggle India dataset (${primary.distance}, ~${primary.reaching_time} drive + ${Math.round(primary.wait)} min predicted wait) with ${primary.type} compatibility.`
+      ? allOutOfRange
+        ? `Beyond safe battery reach (${safeRangeKm} km safe limit): nearest station requires ${primary.road_distance_km} km road distance (~${primary.reaching_time} route + ${Math.round(primary.wait)} min wait).`
+        : `Safe to reach within your ${safeRangeKm} km safe battery reserve: ${primary.reaching_time} route reaching time + ${Math.round(primary.wait)} min predicted wait (${primary.distance}).`
       : "No compatible stations found in the active dataset.",
     driver: {
       lat: driverLat,
@@ -487,28 +545,36 @@ export function recommendStation(
       city: params.city || DEFAULT_DRIVER.city,
       country: "India",
       battery_percent: battery,
+      estimated_range_km: Math.round(reachableRange * 10) / 10,
+      safe_range_km: safeRangeKm,
     },
     trace: [
       {
         tool_name: "get_driver_battery_status",
-        args: { battery_percent: battery, lat: Number(driverLat.toFixed(4)), lon: Number(driverLon.toFixed(4)) },
-        result: `${battery}% battery · ${(battery * 4.1).toFixed(0)} km estimated range`,
+        args: {
+          battery_percent: battery,
+          estimated_range_km: Math.round(reachableRange * 10) / 10,
+          safe_range_km: safeRangeKm,
+        },
+        result: `${battery}% battery · ${Math.round(reachableRange)} km est. range (${safeRangeKm} km safe reach with 15% buffer)`,
       },
       {
         tool_name: "calculate_route_distance",
-        args: { driver_lat: driverLat, driver_lon: driverLon, candidate_count: reachable.length },
-        result: `Live distance & reaching time computed across ${reachable.length} reachable stations within ${reachableRange.toFixed(1)} km`,
+        args: { driver_lat: driverLat, driver_lon: driverLon, safe_count: safeStations.length, out_of_range_count: outOfRangeCount },
+        result: `${safeStations.length} green (safe to reach) · ${outOfRangeCount} red (beyond safe range)`,
       },
       {
         tool_name: "predict_station_wait_time",
-        args: { candidate_count: reachable.length },
-        result: `Wait estimates calculated across ${reachable.length} compatible India stations`,
+        args: { candidate_count: candidatePool.length },
+        result: `Route reaching time & predicted wait computed across ${candidatePool.length} compatible stations`,
       },
       {
         tool_name: "recommendation_guardrail",
-        args: { preferred_plug: preferredPlug, reachable_range_km: Math.round(reachableRange * 10) / 10 },
+        args: { preferred_plug: preferredPlug, safe_range_km: safeRangeKm },
         result: primary
-          ? `${reachable.length} reachable · ${primary.name} (${primary.reaching_time} reach) selected`
+          ? allOutOfRange
+            ? `Warning: 0 safely reachable · nearest ${primary.name} (${primary.reaching_time} route, ${Math.round(primary.wait)}m wait)`
+            : `${primary.name} selected: ${primary.reaching_time} route reaching time + ${Math.round(primary.wait)} min wait`
           : "No station matched guardrails",
       },
     ],

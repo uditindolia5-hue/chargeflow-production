@@ -93,3 +93,37 @@ test("cleanUploadedCsv validates and removes duplicates", () => {
   assert.equal(report.duplicate_rows, 1);
   assert.equal(report.rejected_rows, 0);
 });
+
+test("classifies stations green when safely within battery range and red when beyond safe reach", () => {
+  const stations = parseStationsCsvContent(SAMPLE_KAGGLE_CSV);
+  // Edapally is ~0.2 km away (safe at 10 km range), Neriyamangalam is ~51 km away (unsafe at 10 km range)
+  const ranked = rankNearbyStations(stations, {
+    driverLat: 10.025,
+    driverLon: 76.308,
+    maxRangeKm: 10,
+    limit: 5,
+  });
+  const edapally = ranked.find((s) => s.id === "IN-313859");
+  const farStation = ranked.find((s) => s.id === "IN-313858");
+  assert.ok(edapally);
+  assert.ok(farStation);
+  assert.equal(edapally.reachable_safely, true);
+  assert.equal(edapally.reach_color, "green");
+  assert.equal(farStation.reachable_safely, false);
+  assert.equal(farStation.reach_color, "red");
+});
+
+test("recommendStation flags when no station is within safe range", () => {
+  const stations = parseStationsCsvContent(SAMPLE_KAGGLE_CSV);
+  const rec = recommendStation(stations, {
+    maxRangeKm: 2,
+    preferredPlug: "CCS",
+    driverLat: 10.0,
+    driverLon: 76.28,
+  });
+  assert.equal(rec.all_out_of_range, true);
+  assert.equal(rec.safe_reachable_count, 0);
+  assert.ok(rec.recommendation);
+  assert.equal(rec.recommendation.reachable_safely, false);
+});
+
