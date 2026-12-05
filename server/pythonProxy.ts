@@ -46,6 +46,8 @@ export function registerPythonApiProxy(app: Express) {
       "authorization",
       "cookie",
       "accept",
+      "x-forwarded-host",
+      "x-forwarded-proto",
     ]) {
       const value = req.get(headerName);
       if (value) headers[headerName] = value;
