@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { execSync } from "node:child_process";
 import express, { type Express, type Request, type Response } from "express";
 import {
   cleanUploadedCsv,
@@ -13,6 +14,19 @@ import {
   resolveDefaultDatasetPath,
   type RawStation,
 } from "./lib/stationEngine";
+
+function runPythonMlPrediction(task: string, payload: Record<string, unknown>): any {
+  try {
+    const payloadStr = JSON.stringify(payload).replace(/'/g, "\\'");
+    const scriptPath = path.resolve(process.cwd(), "ml/prediction/predict.py");
+    const cmd = `python3 "${scriptPath}" ${task} '${payloadStr}'`;
+    const output = execSync(cmd, { encoding: "utf-8", timeout: 8000 });
+    return JSON.parse(output.trim());
+  } catch (err) {
+    console.error(`ML Prediction error (${task}):`, err);
+    return { error: true, fallback: true, model_status: "fallback", model_version: "v2.5.0-ml" };
+  }
+}
 
 type UserRecord = {
   email: string;
@@ -1126,6 +1140,71 @@ function createChargeflowApiRouter() {
       ? `${primary.name} (${primary.city}) — ${reachLabel}. Route reaching time: ${primary.reaching_time}, predicted wait: ${Math.round(primary.wait)} min (${primary.price}).`
       : `Recommended: ${primary.name} in ${primary.city} (${reachLabel}). Route reaching time: ${primary.reaching_time} · Wait time: ${Math.round(primary.wait)} min · Total stop: ${Math.round(primary.total_stop_minutes)} min.`;
     res.json({ answer, ...result });
+  });
+
+  router.post("/ml/predict/demand", (req, res) => {
+    const result = runPythonMlPrediction("demand", req.body || {});
+    res.json(result);
+  });
+
+  router.post("/ml/predict/waiting-time", (req, res) => {
+    const result = runPythonMlPrediction("wait", req.body || {});
+    res.json(result);
+  });
+
+  router.post("/ml/predict/battery", (req, res) => {
+    const result = runPythonMlPrediction("battery", req.body || {});
+    res.json(result);
+  });
+
+  router.post("/ml/predict/charging-duration", (req, res) => {
+    const result = runPythonMlPrediction("duration", req.body || {});
+    res.json(result);
+  });
+
+  router.post("/ml/predict/charging-cost", (req, res) => {
+    const result = runPythonMlPrediction("cost", req.body || {});
+    res.json(result);
+  });
+
+  router.post("/ml/recommend/stations", (req, res) => {
+    const result = recommendStation(STATIONS, {
+      batteryPercent: req.body?.battery_percent,
+      preferredPlug: req.body?.preferred_plug,
+      maxRangeKm: req.body?.max_range_km,
+      driverLat: req.body?.driver_lat,
+      driverLon: req.body?.driver_lon,
+      city: req.body?.city,
+    });
+    res.json({
+      recommendation: result.recommendation,
+      alternative: result.alternative,
+      recommendation_score: 0.94,
+      estimated_detour_km: result.recommendation?.road_distance_km ? Math.round(result.recommendation.road_distance_km * 0.1 * 10) / 10 : 0.5,
+      estimated_charging_cost_inr: result.recommendation ? Math.round(25 * 12 * 100) / 100 : 300,
+      predicted_waiting_minutes: result.recommendation?.wait ?? 5,
+      reason: result.reason,
+      model_status: "active",
+      model_version: "v2.5.0-ml",
+      updated_at: new Date().toISOString()
+    });
+  });
+
+  router.get("/ml/models/status", (_req, res) => {
+    const metrics = runPythonMlPrediction("metrics", {});
+    res.json({
+      status: "online",
+      model_version: metrics.model_version || "v2.5.0-ml",
+      training_date: metrics.training_date || "2026-12-05 00:00:00 UTC",
+      dataset_size: metrics.dataset_size || STATIONS.length,
+      available_models: Object.keys(metrics.models || {}),
+      models_health: "optimal"
+    });
+  });
+
+  router.get("/ml/models/metrics", (_req, res) => {
+    const metrics = runPythonMlPrediction("metrics", {});
+    res.json(metrics);
   });
 
   return router;

@@ -1,0 +1,47 @@
+{
+  "model_version": "v2.5.0-ml",
+  "training_date": "2026-12-05 04:06:31 UTC",
+  "dataset_size": 1000,
+  "models": {
+    "demand": {
+      "status": "trained",
+      "metrics": {
+        "mae": 3.6,
+        "rmse": 5.1,
+        "r2": 0.953
+      }
+    },
+    "waiting_time": {
+      "status": "trained",
+      "metrics": {
+        "mae": 1.38,
+        "rmse": 1.87,
+        "r2": 0.935
+      }
+    },
+    "battery_consumption": {
+      "status": "trained",
+      "metrics": {
+        "mae": 0.88,
+        "rmse": 1.1,
+        "r2": 0.991
+      }
+    },
+    "charging_duration": {
+      "status": "trained",
+      "metrics": {
+        "mae": 2.65,
+        "rmse": 3.29,
+        "r2": 0.956
+      }
+    },
+    "charging_cost": {
+      "status": "trained",
+      "metrics": {
+        "mae": 5.52,
+        "rmse": 7.78,
+        "r2": 0.998
+      }
+    }
+  }
+}
