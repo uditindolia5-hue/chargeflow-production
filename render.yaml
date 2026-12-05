@@ -11,15 +11,11 @@ services:
         value: production
       - key: CHARGEFLOW_PYTHON_PORT
         value: "8001"
-      - key: CHARGEFLOW_DATA_DIR
-        value: /var/lib/chargeflow
+      - key: CHARGEFLOW_DATABASE_URL
+        sync: false
       - key: CHARGEFLOW_SESSION_SECRET
         generateValue: true
       - key: FRONTEND_URL
         sync: false
       - key: CHARGEFLOW_FRONTEND_URL
         sync: false
-    disk:
-      name: chargeflow-data
-      mountPath: /var/lib/chargeflow
-      sizeGB: 1

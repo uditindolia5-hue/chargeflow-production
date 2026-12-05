@@ -22,6 +22,13 @@ from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 def load_local_env() -> None:
     env_path = Path(__file__).resolve().parents[1] / ".env.local"
     if not env_path.exists():
@@ -255,24 +262,90 @@ def lookup_vehicle_details(vehicle_name: str) -> dict[str, Any]:
     return selected
 
 
-def auth_db() -> sqlite3.Connection:
-    AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(AUTH_DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
-    if "active" not in columns: connection.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-    if "updated_at" not in columns: connection.execute("ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
-    if "phone" not in columns: connection.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
-    if "email_verified" not in columns: connection.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
-    connection.execute("CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
-    profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
-    if "range_km" not in profile_columns: connection.execute("ALTER TABLE profiles ADD COLUMN range_km REAL NOT NULL DEFAULT 0")
-    connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, range_km REAL NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at INTEGER NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS automation_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_status TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS automation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)")
+class PostgresCursor:
+    def __init__(self, cursor: Any):
+        self.cursor = cursor
+        self.lastrowid: int | None = None
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> "PostgresCursor":
+        normalized = query.replace("?", "%s")
+        if normalized.lstrip().upper().startswith("INSERT INTO AUTOMATION_RULES") and "RETURNING" not in normalized.upper():
+            normalized += " RETURNING id"
+        self.cursor.execute(normalized, params)
+        if normalized.upper().endswith("RETURNING ID"):
+            row = self.cursor.fetchone()
+            self.lastrowid = row["id"] if row else None
+        return self
+
+    def fetchone(self) -> Any:
+        return self.cursor.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return self.cursor.fetchall()
+
+
+class PostgresConnection:
+    def __init__(self, connection: Any):
+        self.connection = connection
+
+    def __enter__(self) -> "PostgresConnection":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        if exc_type:
+            self.connection.rollback()
+        self.connection.close()
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> PostgresCursor:
+        cursor = self.connection.cursor()
+        return PostgresCursor(cursor).execute(query, params)
+
+    def commit(self) -> None:
+        self.connection.commit()
+
+
+def _postgres_schema(connection: PostgresConnection) -> None:
+    statements = [
+        "CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh DOUBLE PRECISION NOT NULL DEFAULT 78, range_km DOUBLE PRECISION NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat DOUBLE PRECISION NOT NULL DEFAULT 28.6139, lon DOUBLE PRECISION NOT NULL DEFAULT 77.209, updated_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS admin_audit (id BIGSERIAL PRIMARY KEY, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS automation_rules (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at BIGINT, last_status TEXT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS automation_events (id BIGSERIAL PRIMARY KEY, rule_id BIGINT NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at BIGINT NOT NULL)",
+    ]
+    for statement in statements:
+        connection.execute(statement)
+    connection.commit()
+
+
+def auth_db() -> Any:
+    database_url = os.getenv("CHARGEFLOW_DATABASE_URL", "").strip()
+    if database_url:
+        if psycopg is None or dict_row is None:
+            raise RuntimeError("CHARGEFLOW_DATABASE_URL is configured but psycopg is not installed")
+        connection = PostgresConnection(psycopg.connect(database_url, row_factory=dict_row))
+        _postgres_schema(connection)
+    else:
+        if os.getenv("NODE_ENV", "").lower() == "production":
+            raise RuntimeError("CHARGEFLOW_DATABASE_URL must be configured in production; Render Free does not persist local files")
+        AUTH_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(AUTH_DB_PATH)
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', active INTEGER NOT NULL DEFAULT 1, email_verified INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+        if "active" not in columns: connection.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        if "updated_at" not in columns: connection.execute("ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+        if "phone" not in columns: connection.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+        if "email_verified" not in columns: connection.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
+        connection.execute("CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS email_verifications (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+        profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
+        if "range_km" not in profile_columns: connection.execute("ALTER TABLE profiles ADD COLUMN range_km REAL NOT NULL DEFAULT 0")
+        connection.execute("CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, vehicle_name TEXT NOT NULL DEFAULT '', battery_capacity_kwh REAL NOT NULL DEFAULT 78, range_km REAL NOT NULL DEFAULT 0, preferred_plug TEXT NOT NULL DEFAULT 'CCS', battery_percent INTEGER NOT NULL DEFAULT 18, city TEXT NOT NULL DEFAULT 'New Delhi', lat REAL NOT NULL DEFAULT 28.6139, lon REAL NOT NULL DEFAULT 77.209, updated_at INTEGER NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, admin_email TEXT NOT NULL, action TEXT NOT NULL, target_email TEXT, details TEXT, created_at INTEGER NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS automation_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL DEFAULT 'in_app', threshold INTEGER NOT NULL DEFAULT 20, enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_status TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS automation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL, email TEXT NOT NULL, event TEXT NOT NULL, connector TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL)")
     # Remove only the two shipped local demo identities. Real configured accounts
     # and user-created accounts are never removed by this cleanup.
     connection.execute("DELETE FROM profiles WHERE email IN ('user@chargeflow.local', 'admin@chargeflow.local')")
