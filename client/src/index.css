@@ -239,3 +239,5 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .edit-automation { color: #4f7180; background: #eef6f7; border-color: #d5e7ea; }.edit-automation:hover { background: #deeff2; }.cancel-edit { padding: 10px 12px; color: var(--muted); background: transparent; border: 1px solid var(--line); border-radius: 8px; font-size: 10px; font-weight: 700; }.cancel-edit:hover { color: var(--ink); background: #f1f5f1; }
 .delete-label { display: inline; }.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 @media (max-width: 560px) { .rule-card { align-items: flex-start; flex-wrap: wrap; }.rule-info { flex-basis: calc(100% - 45px); }.rule-toggle, .icon-action { flex: 1; }.delete-label { display: inline; } }
+
+.recommendation-rate { display: flex; align-items: center; gap: 6px; margin: -7px 0 18px; color: #d0e9d8; font: 10px 'DM Mono', monospace; }

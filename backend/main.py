@@ -9,11 +9,13 @@ import base64
 import hmac
 import sqlite3
 import time
+from datetime import datetime
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
@@ -385,6 +387,25 @@ def infer_plugs(raw_type: str) -> tuple[list[str], str]:
     return ["Type 2", "AC"], "Type 2 · AC"
 
 
+def india_now() -> datetime:
+    return datetime.now(ZoneInfo("Asia/Kolkata"))
+
+
+def refresh_station_estimate(station: dict[str, Any]) -> dict[str, Any]:
+    """Recalculate the reproducible station wait estimate for the current India time."""
+    current = dict(station)
+    current_time = india_now()
+    current["wait"] = predict_wait(
+        int(current["current_occupancy"]),
+        int(current["num_plugs"]),
+        current_time.hour,
+        current_time.weekday(),
+    )
+    current["wait_minutes"] = current["wait"]
+    current["wait_prediction"] = "Predicted from occupancy, connector count, hour and day"
+    return current
+
+
 def load_india_stations(dataset_path: Path | None = None) -> list[dict[str, Any]]:
     source_path = dataset_path or ACTIVE_DATASET_PATH
     if not source_path.exists():
@@ -402,7 +423,10 @@ def load_india_stations(dataset_path: Path | None = None) -> list[dict[str, Any]
             # Synthetic live state keeps the demo reproducible until occupancy telemetry is connected.
             num_plugs = 6 if "CCS" in plug_types else 4
             occupied = (index * 3 + len(row.get("city", ""))) % num_plugs
-            wait = predict_wait(occupied, num_plugs, 9, 1)
+            current_time = india_now()
+            wait = predict_wait(occupied, num_plugs, current_time.hour, current_time.weekday())
+            charging_rate_kw = 60 if "CCS" in plug_types else 22
+            price_per_kwh = 12 if "CCS" in plug_types else 8
             rows.append({
                 "id": f"IN-{index + 1:04d}",
                 "name": row.get("name", "Unnamed charging station").strip(),
@@ -416,8 +440,12 @@ def load_india_stations(dataset_path: Path | None = None) -> list[dict[str, Any]
                 "distance_km": distance,
                 "drive_minutes": max(5, round(distance / 0.65)) if distance > 8 else max(5, round(distance * 3.5)),
                 "wait": wait,
-                "price": "₹12/kWh" if "CCS" in plug_types else "₹8/kWh",
-                "price_per_kwh": 12 if "CCS" in plug_types else 8,
+                "wait_minutes": wait,
+                "wait_prediction": "Predicted from occupancy, connector count, hour and day",
+                "price": f"₹{price_per_kwh}/kWh",
+                "price_per_kwh": price_per_kwh,
+                "charging_rate_kw": charging_rate_kw,
+                "charging_rate": f"Up to {charging_rate_kw} kW",
                 "plugs": f"{num_plugs - occupied} / {num_plugs} free",
                 "num_plugs": num_plugs,
                 "current_occupancy": occupied,
@@ -882,11 +910,11 @@ def stations(limit: int = Query(default=50, ge=1, le=2000), city: str | None = N
     filtered = STATIONS
     if city:
         filtered = [station for station in STATIONS if city.lower() in station["city"].lower()]
-    return filtered[:limit]
+    return [refresh_station_estimate(station) for station in filtered[:limit]]
 
 @app.get("/network/summary")
 def network_summary(city: str | None = None) -> dict[str, Any]:
-    filtered = [station for station in STATIONS if not city or city.lower() in station["city"].lower()]
+    filtered = [refresh_station_estimate(station) for station in STATIONS if not city or city.lower() in station["city"].lower()]
     if not filtered:
         return {"station_count": 0, "open_connectors": 0, "total_connectors": 0, "average_wait": 0, "low_wait_count": 0, "average_price": 0, "updated_at": int(time.time())}
     open_connectors = sum(max(0, int(station["num_plugs"]) - int(station["current_occupancy"])) for station in filtered)
@@ -908,7 +936,7 @@ def predict(request: PredictionRequest) -> dict[str, Any]:
 
 @app.post("/recommend")
 def recommend(request: RecommendationRequest) -> dict[str, Any]:
-    compatible = [station for station in STATIONS if request.preferred_plug.upper() in station["plug_types"]]
+    compatible = [refresh_station_estimate(station) for station in STATIONS if request.preferred_plug.upper() in station["plug_types"]]
     if request.city:
         city_matches = [station for station in compatible if request.city.lower() in station["city"].lower()]
         if city_matches:
