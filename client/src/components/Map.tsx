@@ -114,6 +114,8 @@ interface MapViewProps {
   initialCenter?: google.maps.LatLngLiteral;
   initialZoom?: number;
   onMapReady?: (map: google.maps.Map) => void;
+  markers?: Array<{ id: string; position: google.maps.LatLngLiteral; title: string; label?: string }>;
+  userLocation?: google.maps.LatLngLiteral;
 }
 
 export function MapView({
@@ -121,9 +123,35 @@ export function MapView({
   initialCenter = { lat: 37.7749, lng: -122.4194 },
   initialZoom = 12,
   onMapReady,
+  markers = [],
+  userLocation,
 }: MapViewProps) {
   const mapContainer = useRef<HTMLDivElement>(null);
   const map = useRef<google.maps.Map | null>(null);
+  const stationMarkers = useRef<google.maps.Marker[]>([]);
+  const userMarker = useRef<google.maps.Marker | null>(null);
+
+  const updateMarkers = () => {
+    if (!map.current || !window.google?.maps) return;
+    stationMarkers.current.forEach((marker) => marker.setMap(null));
+    stationMarkers.current = markers.map((item) => new window.google!.maps.Marker({
+      map: map.current,
+      position: item.position,
+      title: item.title,
+      label: item.label,
+    }));
+    if (userMarker.current) userMarker.current.setMap(null);
+    if (userLocation) {
+      userMarker.current = new window.google.maps.Marker({
+        map: map.current,
+        position: userLocation,
+        title: "Your current GPS location",
+        label: "You",
+        zIndex: 1000,
+      });
+      map.current.setCenter(userLocation);
+    }
+  };
 
   const init = usePersistFn(async () => {
     await loadMapScript();
@@ -143,11 +171,16 @@ export function MapView({
     if (onMapReady) {
       onMapReady(map.current);
     }
+    updateMarkers();
   });
 
   useEffect(() => {
     init();
   }, [init]);
+
+  useEffect(() => {
+    updateMarkers();
+  }, [markers, userLocation]);
 
   return (
     <div ref={mapContainer} className={cn("w-full h-[500px]", className)} />

@@ -40,6 +40,7 @@ import {
 import { API_BASE } from "@/lib/api";
 import { clearSession, getSession } from "@/lib/auth";
 import { LoadingDots } from "@/components/LoadingDots";
+import { MapView } from "@/components/Map";
 
 type Station = {
   id: string;
@@ -58,6 +59,8 @@ type Station = {
   address?: string;
   connectors?: string;
   occupancy?: string;
+  stationLat?: number;
+  stationLon?: number;
 };
 
 type LocationContext = { label: string; city: string; lat: number; lon: number };
@@ -324,6 +327,8 @@ export default function Home() {
           address: String(row.address ?? `${String(row.city ?? "India")}, ${String(row.state ?? "")}`),
           connectors: String(row.plugs ?? "—"),
           occupancy: row.current_occupancy !== undefined ? `${String(row.current_occupancy)} occupied` : "Live occupancy unavailable",
+          stationLat: Number(row.lat),
+          stationLon: Number(row.lon),
           tone: index % 3 === 0 ? "mint" : index % 3 === 1 ? "amber" : "coral",
           x: [68, 42, 77, 22, 58, 33, 83, 14, 52, 28, 72, 45][index] ?? 50,
           y: [34, 56, 66, 33, 21, 72, 44, 58, 78, 42, 17, 86][index] ?? 50,
@@ -479,16 +484,7 @@ export default function Home() {
 
           <section className="map-card">
             <div className="card-header map-header"><div><div className="eyebrow">Live station map</div><h2>Nearby charging network</h2></div><div className="map-actions"><button className="map-control" onClick={() => setTraceOpen(true)}><Layers3 size={15} /> Layers</button><button className="map-control" onClick={() => setSelectedId(networkStations[0]?.id ?? "IN-0001")}><LocateFixed size={15} /> Recenter</button></div></div>
-            <div className="map-canvas"><div className="map-zoom-layer" style={{ transform: `scale(${mapZoom})` }}>
-              <div className="map-water" />
-              <div className="map-grid grid-a" /><div className="map-grid grid-b" />
-              <div className="map-road road-1" /><div className="map-road road-2" /><div className="map-road road-3" /><div className="map-road road-4" /><div className="map-road road-5" />
-              <div className="map-label label-one">DELHI NCR</div><div className="map-label label-two">CONNAUGHT PLACE</div><div className="map-label label-three">GURUGRAM</div><div className="map-label label-four">JAIPUR–DELHI NH 8</div>
-              <div className="driver-location" style={driverMapPosition}><span className="driver-ring" /><span className="driver-pin"><Navigation size={13} fill="currentColor" /></span><span className="driver-location-label">{gpsStatus === "active" ? "Your GPS location" : "Current location"}</span></div>
-              {networkStations.map((station) => <StationMarker key={station.id} station={{ ...station, selected: station.id === selectedId }} onSelect={selectStation} />)}
-              <div className="map-legend"><span><i className="legend-dot mint-dot" /> Low wait</span><span><i className="legend-dot amber-dot" /> Moderate</span><span><i className="legend-dot coral-dot" /> Busy</span></div>
-              </div><div className="map-zoom"><button onClick={() => setMapZoom((zoom) => Math.min(1.35, zoom + .15))} aria-label="Zoom in">+</button><button onClick={() => setMapZoom((zoom) => Math.max(.85, zoom - .15))} aria-label="Zoom out">−</button></div>
-            </div>
+            <div className="map-canvas real-map-canvas"><MapView className="h-full" initialCenter={{ lat: locationContext.lat, lng: locationContext.lon }} initialZoom={12} userLocation={{ lat: locationContext.lat, lng: locationContext.lon }} markers={networkStations.filter((station) => Number.isFinite(station.stationLat) && Number.isFinite(station.stationLon)).map((station) => ({ id: station.id, position: { lat: station.stationLat!, lng: station.stationLon! }, title: `${station.name} · ${station.wait} min wait`, label: station.wait <= 5 ? "✓" : "⚡" }))} /></div>
             <div className="map-footer"><span><span className="refresh-dot" /> {gpsStatus === "active" ? `${locationContext.lat.toFixed(5)}, ${locationContext.lon.toFixed(5)}` : gpsStatus === "locating" ? "Locating you…" : "GPS unavailable"}</span><span>Nearby stations use your coordinates</span><button onClick={refreshNetwork} disabled={refreshing}><RefreshCw size={13} className={refreshing ? "spin" : ""} /> {refreshing ? "Refreshing…" : "Refresh network"}</button><button onClick={() => document.getElementById("station-comparison")?.scrollIntoView({ behavior: "smooth" })}>View all 12 stations <ArrowUpRight size={14} /></button></div>
           </section>
 
