@@ -321,6 +321,10 @@ def _postgres_schema(connection: PostgresConnection) -> None:
 
 def auth_db() -> Any:
     database_url = os.getenv("CHARGEFLOW_DATABASE_URL", "").strip()
+    if not database_url:
+        legacy_url = os.getenv("DATABASE_URL", "").strip()
+        if legacy_url.startswith(("postgres://", "postgresql://")):
+            database_url = legacy_url
     if database_url:
         if psycopg is None or dict_row is None:
             raise RuntimeError("CHARGEFLOW_DATABASE_URL is configured but psycopg is not installed")
@@ -653,17 +657,24 @@ def google_callback(request: Request, code: str, state: str):
     if not access_token:
         raise HTTPException(status_code=503, detail="Google sign-in is unavailable because Google rejected the OAuth client credentials.")
     profile_request = UrlRequest("https://openidconnect.googleapis.com/v1/userinfo", headers={"Authorization": f"Bearer {access_token}"})
-    with urlopen(profile_request, timeout=15) as profile_response:
-        profile = json.loads(profile_response.read().decode())
+    try:
+        with urlopen(profile_request, timeout=15) as profile_response:
+            profile = json.loads(profile_response.read().decode())
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Google sign-in could not read your Google profile. Please try again.") from error
     email = str(profile["email"]).lower()
     name = str(profile.get("name", "Google user"))
-    with auth_db() as connection:
-        now = int(time.time())
-        connection.execute(
-            "INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, 1, ?, ?) ON CONFLICT(email) DO UPDATE SET name=excluded.name, email_verified=1, updated_at=excluded.updated_at",
-            (email, name, "google:" + secrets.token_urlsafe(24), now, now),
-        )
-        connection.commit()
+    try:
+        with auth_db() as connection:
+            now = int(time.time())
+            connection.execute(
+                "INSERT INTO users (email, name, password_hash, role, active, email_verified, created_at, updated_at) VALUES (?, ?, ?, 'user', 1, 1, ?, ?) ON CONFLICT(email) DO UPDATE SET name=excluded.name, email_verified=1, updated_at=excluded.updated_at",
+                (email, name, "google:" + secrets.token_urlsafe(24), now, now),
+            )
+            connection.commit()
+    except Exception as error:
+        print(f"[Auth] Google account persistence failed: {type(error).__name__}")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable. Configure a valid PostgreSQL CHARGEFLOW_DATABASE_URL in Render.") from error
     token = create_session(email, "user", name)
     frontend = callback_frontend_url(request)
     return RedirectResponse(f"{frontend}/login?token={token}&email={urlencode({'email': email})[6:]}&role=user")
